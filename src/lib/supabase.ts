@@ -39,6 +39,9 @@ function createConfiguredClient(url: string, key: string): SupabaseClient | null
   });
 }
 
+let activeUrl = initialUrl;
+let activeKey = initialPublishableKey;
+
 export let supabase: SupabaseClient | null = createConfiguredClient(
   initialUrl,
   initialPublishableKey
@@ -46,14 +49,20 @@ export let supabase: SupabaseClient | null = createConfiguredClient(
 export let isSupabaseConfigured: boolean = Boolean(supabase);
 
 /**
- * Hydrates the browser Supabase client from runtime public config when env vars
- * are injected at runtime (e.g., container deployment) rather than Vite build time.
+ * Hydrates or updates the browser Supabase client from runtime public config
+ * (e.g., container deployment or freshly completed installation wizard).
  * Rejects invalid URLs and blocks any privileged service_role/secret key.
  */
 export function initSupabaseRuntimeConfig(url: string, publishableKey: string): boolean {
-  if (supabase && isSupabaseConfigured) return true;
-  const nextClient = createConfiguredClient(url, publishableKey);
+  const cleanUrl = url.trim();
+  const cleanKey = publishableKey.trim();
+  if (supabase && isSupabaseConfigured && activeUrl === cleanUrl && activeKey === cleanKey) {
+    return true;
+  }
+  const nextClient = createConfiguredClient(cleanUrl, cleanKey);
   if (!nextClient) return false;
+  activeUrl = cleanUrl;
+  activeKey = cleanKey;
   supabase = nextClient;
   isSupabaseConfigured = true;
   return true;

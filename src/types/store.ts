@@ -172,6 +172,10 @@ export interface SiteSettings {
   id: string;
   siteName: string;
   siteTagline: string;
+  siteTitle?: string;
+  siteDescription?: string;
+  logoUrl?: string;
+  faviconUrl?: string;
   supportEmail: string;
   vipCouponCode: string;
   vipCouponText: string;

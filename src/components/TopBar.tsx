@@ -10,6 +10,7 @@ interface TopBarProps {
   cartCount?: number;
   siteName?: string;
   siteTagline?: string;
+  logoUrl?: string;
   onOpenMenu: () => void;
   onToggleSearch: () => void;
   onSearchChange?: (value: string) => void;
@@ -54,6 +55,7 @@ export function TopBar({
   cartCount = 0,
   siteName = 'ToolBazaar',
   siteTagline = 'Premium Tools & Digital Products',
+  logoUrl,
   onOpenMenu,
   onToggleSearch,
   onSearchChange,
@@ -81,7 +83,15 @@ export function TopBar({
             aria-label={`${siteName} Home`}
             className="flex items-center gap-1.5 sm:gap-2 text-left min-w-0 group focus-visible:outline-2 focus-visible:outline-[#A855F7] rounded-xl py-1"
           >
-            <ToolBazaarBolt className="w-6 h-6 sm:w-8 sm:h-8 shrink-0 transition-transform duration-200 group-hover:scale-105" />
+            {logoUrl ? (
+              <img
+                src={logoUrl}
+                alt={`${siteName} logo`}
+                className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg object-contain shrink-0 transition-transform duration-200 group-hover:scale-105"
+              />
+            ) : (
+              <ToolBazaarBolt className="w-6 h-6 sm:w-8 sm:h-8 shrink-0 transition-transform duration-200 group-hover:scale-105" />
+            )}
             <div className="min-w-0">
               <div className="font-display font-extrabold text-[19px] sm:text-[23px] leading-[1.06] tracking-tight whitespace-nowrap">
                 {renderSplitBrandName(siteName)}

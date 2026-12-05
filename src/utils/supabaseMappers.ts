@@ -457,6 +457,10 @@ export interface DbSiteSettingsRow {
   id: string;
   site_name?: string | null;
   site_tagline?: string | null;
+  site_title?: string | null;
+  site_description?: string | null;
+  logo_url?: string | null;
+  favicon_url?: string | null;
   support_email?: string | null;
   vip_coupon_code?: string | null;
   vip_coupon_text?: string | null;
@@ -467,16 +471,31 @@ export const DEFAULT_SITE_SETTINGS: SiteSettings = {
   id: 'main',
   siteName: 'ToolBazaar',
   siteTagline: 'Premium Tools & Digital Products',
+  siteTitle: 'ToolBazaar — Premium Tools & Digital Products',
+  siteDescription:
+    'Get official, safe & instant access to top AI, video, design, and productivity tools at the lowest prices.',
   supportEmail: 'support@toolbazaar.in',
   vipCouponCode: 'BAZAAR20',
   vipCouponText: 'Apply BAZAAR20 at checkout for 20% extra discount on all tools.',
 };
 
 export function mapSiteSettingsRow(row: DbSiteSettingsRow): SiteSettings {
+  const siteName = String(row.site_name || DEFAULT_SITE_SETTINGS.siteName).trim();
+  const siteTagline = String(row.site_tagline || DEFAULT_SITE_SETTINGS.siteTagline).trim();
   return {
     id: String(row.id || 'main'),
-    siteName: String(row.site_name || DEFAULT_SITE_SETTINGS.siteName).trim(),
-    siteTagline: String(row.site_tagline || DEFAULT_SITE_SETTINGS.siteTagline).trim(),
+    siteName,
+    siteTagline,
+    siteTitle:
+      typeof row.site_title === 'string' && row.site_title.trim()
+        ? row.site_title.trim()
+        : `${siteName} — ${siteTagline}`,
+    siteDescription:
+      typeof row.site_description === 'string' && row.site_description.trim()
+        ? row.site_description.trim()
+        : DEFAULT_SITE_SETTINGS.siteDescription,
+    logoUrl: sanitizeSafeMediaUrl(row.logo_url),
+    faviconUrl: sanitizeSafeMediaUrl(row.favicon_url),
     supportEmail: String(row.support_email || DEFAULT_SITE_SETTINGS.supportEmail).trim(),
     vipCouponCode: String(row.vip_coupon_code || DEFAULT_SITE_SETTINGS.vipCouponCode).trim(),
     vipCouponText: String(row.vip_coupon_text || DEFAULT_SITE_SETTINGS.vipCouponText).trim(),

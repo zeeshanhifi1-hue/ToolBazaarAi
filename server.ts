@@ -80,14 +80,40 @@ import {
 import { calculateDiscountPercent } from './src/utils/storeLogic.ts';
 import {
   classifySupabaseTableProbeError,
-  evaluateSystemSetupState,
   isLikelyServiceRoleKey,
   isValidSupabaseUrl,
-  REQUIRED_SUPABASE_TABLES,
-  type RequiredSupabaseTable,
-  type SystemStatusPayload,
-  type TableProbeOutcome,
 } from './src/utils/supabaseSetupLogic.ts';
+import {
+  buildConsolidatedInstallSql,
+  buildPendingMigrationsSql,
+  CORE_STOREFRONT_TABLES,
+  LATEST_MIGRATION_VERSION,
+  SUPABASE_MIGRATIONS,
+} from './src/utils/supabaseMigrations.ts';
+import {
+  determineInstallationRequirement,
+  domainsMatch,
+  normalizeCanonicalDomain,
+  sanitizeDiagnosticMessage,
+  validateSupabasePublicCredentials,
+  type InstallationGateDecision,
+  type LiveVerificationReport,
+} from './src/utils/installationLogic.ts';
+import {
+  clearInstallerDraft,
+  createPublicSupabaseClient,
+  extractCanonicalDomainFromReq,
+  fetchSystemErrorLogs,
+  getInstallerDraft,
+  markSystemErrorResolved,
+  readPersistedInstallationRecord,
+  recordSystemError,
+  resolveActiveCredentialsForDomain,
+  runLiveDatabaseVerification,
+  setInstallerDraft,
+  testSupabaseReachability,
+  writePersistedInstallationRecord,
+} from './src/server/installationService.ts';
 import type {
   BrandKey,
   CategoryId,
@@ -217,6 +243,9 @@ const DEFAULT_SITE_SETTINGS: SiteSettings = {
   id: 'main',
   siteName: 'ToolBazaar',
   siteTagline: 'Premium Tools & Digital Products',
+  siteTitle: 'ToolBazaar — Premium Tools & Digital Products',
+  siteDescription:
+    'Get official, safe & instant access to top AI, video, design, and productivity tools at the lowest prices.',
   supportEmail: 'support@toolbazaar.in',
   vipCouponCode: 'BAZAAR20',
   vipCouponText: 'Apply BAZAAR20 at checkout for 20% extra discount on all tools.',
@@ -435,10 +464,22 @@ function slugifyId(raw: string, fallbackPrefix: string): string {
 }
 
 function mapDbSiteSettings(row: Record<string, unknown>): SiteSettings {
+  const siteName = String(row.site_name || DEFAULT_SITE_SETTINGS.siteName).trim();
+  const siteTagline = String(row.site_tagline || DEFAULT_SITE_SETTINGS.siteTagline).trim();
   return {
     id: String(row.id || 'main'),
-    siteName: String(row.site_name || DEFAULT_SITE_SETTINGS.siteName).trim(),
-    siteTagline: String(row.site_tagline || DEFAULT_SITE_SETTINGS.siteTagline).trim(),
+    siteName,
+    siteTagline,
+    siteTitle:
+      typeof row.site_title === 'string' && row.site_title.trim()
+        ? row.site_title.trim()
+        : `${siteName} — ${siteTagline}`,
+    siteDescription:
+      typeof row.site_description === 'string' && row.site_description.trim()
+        ? row.site_description.trim()
+        : DEFAULT_SITE_SETTINGS.siteDescription,
+    logoUrl: sanitizeSafeMediaUrl(row.logo_url),
+    faviconUrl: sanitizeSafeMediaUrl(row.favicon_url),
     supportEmail: String(row.support_email || DEFAULT_SITE_SETTINGS.supportEmail).trim(),
     vipCouponCode: String(row.vip_coupon_code || DEFAULT_SITE_SETTINGS.vipCouponCode).trim(),
     vipCouponText: String(row.vip_coupon_text || DEFAULT_SITE_SETTINGS.vipCouponText).trim(),
@@ -489,16 +530,31 @@ function requireAdminAuth(req: AdminAuthedRequest, res: Response, next: NextFunc
   next();
 }
 
-async function fetchSiteSettingsAuthoritative(): Promise<SiteSettings> {
-  if (supabaseAdmin) {
-    const { data, error } = await supabaseAdmin
+async function fetchSiteSettingsAuthoritative(
+  clientOverride?: SupabaseClient | null
+): Promise<SiteSettings> {
+  const client = clientOverride ?? supabaseAdmin;
+  if (client) {
+    const extended = await client
+      .from('site_settings')
+      .select(
+        'id, site_name, site_tagline, site_title, site_description, logo_url, favicon_url, support_email, vip_coupon_code, vip_coupon_text, updated_at'
+      )
+      .eq('id', 'main')
+      .maybeSingle();
+
+    if (!extended.error && extended.data) {
+      return mapDbSiteSettings(extended.data as Record<string, unknown>);
+    }
+
+    const legacy = await client
       .from('site_settings')
       .select('id, site_name, site_tagline, support_email, vip_coupon_code, vip_coupon_text, updated_at')
       .eq('id', 'main')
       .maybeSingle();
 
-    if (!error && data) {
-      return mapDbSiteSettings(data as Record<string, unknown>);
+    if (!legacy.error && legacy.data) {
+      return mapDbSiteSettings(legacy.data as Record<string, unknown>);
     }
   }
   return memoryStore.settings;
@@ -517,11 +573,9 @@ async function fetchAdminOverviewData() {
       gatewaysRes,
       reviewsRes,
     ] = await Promise.all([
-      supabaseAdmin
-        .from('site_settings')
-        .select('id, site_name, site_tagline, support_email, vip_coupon_code, vip_coupon_text, updated_at')
-        .eq('id', 'main')
-        .maybeSingle(),
+      fetchSiteSettingsAuthoritative(supabaseAdmin)
+        .then((s) => ({ data: s, error: null }))
+        .catch(() => ({ data: memoryStore.settings, error: null })),
       supabaseAdmin
         .from('categories')
         .select('id, label, description, sort_order, is_active')
@@ -568,7 +622,7 @@ async function fetchAdminOverviewData() {
 
     const settings =
       !settingsRes.error && settingsRes.data
-        ? mapDbSiteSettings(settingsRes.data as Record<string, unknown>)
+        ? settingsRes.data
         : memoryStore.settings;
 
     const categories =
@@ -734,138 +788,244 @@ async function startServer() {
     res.status(200).json({ ok: true });
   });
 
-  // Live Supabase database connection & schema status probe (checked silently on backend).
-  // Never leaks secrets or service_role keys; returns schema.sql ONLY when tables are missing.
+  // ==========================================================================
+  // UNIVERSAL AUTOMATIC INSTALLATION, DOMAIN DETECTION & BOOTSTRAP
+  // Never leaks secrets, service_role keys, or technical DB errors to public visitors.
+  // ==========================================================================
+  interface PublicBootstrapStatus {
+    status: 'ready' | 'setup_required';
+    requiresInstallation: boolean;
+    reason: InstallationGateDecision['reason'];
+    initialStep: InstallationGateDecision['initialStep'];
+    currentDomain: string;
+    registeredDomain: string | null;
+    domainMismatch: boolean;
+    hasAdminAccount: boolean;
+    latestMigrationVersion: string;
+    appliedMigrations: string[];
+    pendingMigrations: string[];
+    publicConfig?: {
+      url: string;
+      publishableKey: string;
+    };
+  }
+
   const READY_STATUS_CACHE_TTL_MS = 15_000;
-  let cachedReadyStatus: { payload: SystemStatusPayload; expiresAt: number } | null = null;
-  let inFlightStatusPromise: Promise<SystemStatusPayload> | null = null;
+  const cachedReadyByDomain = new Map<
+    string,
+    { payload: PublicBootstrapStatus; expiresAt: number }
+  >();
+  const inFlightStatusByDomain = new Map<string, Promise<PublicBootstrapStatus>>();
 
-  async function computeSystemStatus(forceFresh = false): Promise<SystemStatusPayload> {
-    if (!forceFresh && cachedReadyStatus && Date.now() < cachedReadyStatus.expiresAt) {
-      return cachedReadyStatus.payload;
+  function invalidateInstallationStatusCache(): void {
+    cachedReadyByDomain.clear();
+  }
+
+  function resolveDomainClients(canonicalDomain: string) {
+    const resolved = resolveActiveCredentialsForDomain({
+      currentDomain: canonicalDomain,
+      envUrl: SUPABASE_URL,
+      envPublishableKey: SUPABASE_PUBLISHABLE_KEY,
+      envServiceRoleKey: SUPABASE_SERVICE_ROLE_KEY,
+    });
+    const publicClient =
+      resolved.supabaseUrl && resolved.supabasePublishableKey
+        ? createPublicSupabaseClient(resolved.supabaseUrl, resolved.supabasePublishableKey)
+        : null;
+    const serviceClient =
+      resolved.serviceRoleKey &&
+      resolved.supabaseUrl &&
+      normalizeCanonicalDomain(resolved.supabaseUrl) === normalizeCanonicalDomain(SUPABASE_URL)
+        ? supabaseAdmin
+        : null;
+    return { ...resolved, publicClient, serviceClient };
+  }
+
+  async function computeSystemStatusForDomain(
+    canonicalDomain: string,
+    forceFresh = false
+  ): Promise<PublicBootstrapStatus> {
+    const normDomain = normalizeCanonicalDomain(canonicalDomain) || 'localhost';
+
+    if (!forceFresh) {
+      const hit = cachedReadyByDomain.get(normDomain);
+      if (hit && Date.now() < hit.expiresAt) {
+        return hit.payload;
+      }
+      const existing = inFlightStatusByDomain.get(normDomain);
+      if (existing) return existing;
     }
 
-    if (!forceFresh && inFlightStatusPromise) {
-      return inFlightStatusPromise;
-    }
+    const runProbe = async (): Promise<PublicBootstrapStatus> => {
+      const ctx = resolveDomainClients(normDomain);
 
-    const runProbe = async (): Promise<SystemStatusPayload> => {
-      if (!isSupabaseEnvFullyConfigured() || !supabaseAdmin) {
-        cachedReadyStatus = null;
-        return evaluateSystemSetupState({
-          supabaseUrl: SUPABASE_URL,
-          supabasePublishableKey: SUPABASE_PUBLISHABLE_KEY,
-          supabaseServiceRoleKey: SUPABASE_SERVICE_ROLE_KEY,
-          tableOutcomes: null,
+      // Domain mismatch against saved installation file: immediately require fresh installation
+      if (ctx.domainMismatchWithFile && ctx.persistedRecord) {
+        const decision = determineInstallationRequirement({
+          currentDomain: normDomain,
+          registeredDomain: ctx.persistedRecord.canonicalDomain,
+          hasValidCredentials: false,
+          isPreviouslyInstalledOnSameDomain: false,
+          isLockedInDb: true,
+          databaseReachable: false,
+          missingCoreTables: [...CORE_STOREFRONT_TABLES],
+          missingAllTables: [...CORE_STOREFRONT_TABLES],
+          appliedMigrations: [],
           hasAdminAccount: false,
         });
-      }
-
-      try {
-        const outcomes: Partial<Record<RequiredSupabaseTable, TableProbeOutcome>> = {};
-        let firstConnectionErrMsg: string | undefined;
-
-        await Promise.all(
-          REQUIRED_SUPABASE_TABLES.map(async (tableName) => {
-            try {
-              const { error } = await supabaseAdmin
-                .from(tableName)
-                .select('*', { head: true, count: 'exact' });
-              const outcome = classifySupabaseTableProbeError(error);
-              outcomes[tableName] = outcome;
-              if (outcome === 'connection_error' && !firstConnectionErrMsg && error?.message) {
-                firstConnectionErrMsg = error.message;
-              }
-            } catch (err) {
-              outcomes[tableName] = 'connection_error';
-              if (!firstConnectionErrMsg && err instanceof Error) {
-                firstConnectionErrMsg = err.message;
-              }
-            }
-          })
-        );
-
-        let hasAdminAccount = false;
-        if (outcomes.admin_accounts === 'ok') {
-          const { count, error: adminErr } = await supabaseAdmin
-            .from('admin_accounts')
-            .select('id', { head: true, count: 'exact' });
-          if (!adminErr && typeof count === 'number' && count > 0) {
-            hasAdminAccount = true;
-          }
-        }
-
-        const evaluation = evaluateSystemSetupState({
-          supabaseUrl: SUPABASE_URL,
-          supabasePublishableKey: SUPABASE_PUBLISHABLE_KEY,
-          supabaseServiceRoleKey: SUPABASE_SERVICE_ROLE_KEY,
-          tableOutcomes: outcomes,
-          hasAdminAccount,
-          connectionErrorMessage: firstConnectionErrMsg,
-        });
-
-        const payload: SystemStatusPayload = {
-          ...evaluation,
-          ...(evaluation.status === 'missing_tables'
-            ? { schemaSql: readSupabaseSchemaSql() }
-            : {}),
-          ...(evaluation.status === 'ready'
-            ? {
-                publicConfig: {
-                  url: SUPABASE_URL,
-                  publishableKey: SUPABASE_PUBLISHABLE_KEY,
-                },
-              }
-            : {}),
+        return {
+          status: 'setup_required',
+          requiresInstallation: true,
+          reason: decision.reason,
+          initialStep: decision.initialStep,
+          currentDomain: decision.currentDomain,
+          registeredDomain: decision.registeredDomain,
+          domainMismatch: true,
+          hasAdminAccount: false,
+          latestMigrationVersion: LATEST_MIGRATION_VERSION,
+          appliedMigrations: [],
+          pendingMigrations: decision.pendingMigrations,
         };
+      }
 
-        if (payload.status === 'ready') {
-          cachedReadyStatus = {
-            payload,
-            expiresAt: Date.now() + READY_STATUS_CACHE_TTL_MS,
-          };
-        } else {
-          cachedReadyStatus = null;
-        }
-
-        return payload;
-      } catch {
-        cachedReadyStatus = null;
-        return evaluateSystemSetupState({
-          supabaseUrl: SUPABASE_URL,
-          supabasePublishableKey: SUPABASE_PUBLISHABLE_KEY,
-          supabaseServiceRoleKey: SUPABASE_SERVICE_ROLE_KEY,
-          tableOutcomes: null,
+      // Missing or invalid credentials
+      if (!ctx.supabaseUrl || !ctx.supabasePublishableKey || !ctx.publicClient) {
+        const invalidSecretLeak = isLikelyServiceRoleKey(SUPABASE_PUBLISHABLE_KEY);
+        const decision = determineInstallationRequirement({
+          currentDomain: normDomain,
+          registeredDomain: null,
+          hasValidCredentials: false,
+          credentialsInvalidReason: invalidSecretLeak ? 'service_role_in_publishable' : null,
+          isPreviouslyInstalledOnSameDomain: false,
+          isLockedInDb: false,
+          databaseReachable: false,
+          missingCoreTables: [...CORE_STOREFRONT_TABLES],
+          missingAllTables: [...CORE_STOREFRONT_TABLES],
+          appliedMigrations: [],
           hasAdminAccount: false,
-          connectionErrorMessage: 'Unable to reach Supabase right now. Check your URL and keys.',
+        });
+        return {
+          status: 'setup_required',
+          requiresInstallation: true,
+          reason: decision.reason,
+          initialStep: decision.initialStep,
+          currentDomain: decision.currentDomain,
+          registeredDomain: null,
+          domainMismatch: false,
+          hasAdminAccount: false,
+          latestMigrationVersion: LATEST_MIGRATION_VERSION,
+          appliedMigrations: [],
+          pendingMigrations: decision.pendingMigrations,
+        };
+      }
+
+      const report = await runLiveDatabaseVerification({
+        supabaseUrl: ctx.supabaseUrl,
+        supabasePublishableKey: ctx.supabasePublishableKey,
+        serviceRoleClient: ctx.serviceClient,
+      });
+
+      const registeredDomain =
+        report.summary.registryDomain || ctx.persistedRecord?.canonicalDomain || null;
+
+      const isPreviouslyInstalledOnSameDomain = Boolean(
+        (ctx.persistedRecord?.installed &&
+          domainsMatch(normDomain, ctx.persistedRecord.canonicalDomain)) ||
+          (report.summary.registryLocked &&
+            registeredDomain &&
+            domainsMatch(normDomain, registeredDomain))
+      );
+
+      if (!report.connected) {
+        void recordSystemError({
+          severity: 'critical',
+          category: 'database_connection',
+          source: 'system_status',
+          message: report.errorMessage || 'Supabase database connection check failed.',
+          details: { domain: normDomain },
+          domain: normDomain,
+          supabaseAdmin: ctx.serviceClient,
         });
       }
+
+      const missingCoreTables = CORE_STOREFRONT_TABLES.filter((t) =>
+        report.missingTables.includes(t)
+      );
+
+      const decision = determineInstallationRequirement({
+        currentDomain: normDomain,
+        registeredDomain,
+        hasValidCredentials: true,
+        isPreviouslyInstalledOnSameDomain,
+        isLockedInDb: report.summary.registryLocked,
+        databaseReachable: report.connected,
+        missingCoreTables,
+        missingAllTables: report.missingTables,
+        appliedMigrations: report.summary.appliedMigrations,
+        hasAdminAccount: report.summary.hasAdminAccount,
+      });
+
+      const payload: PublicBootstrapStatus = {
+        status: decision.requiresInstallation ? 'setup_required' : 'ready',
+        requiresInstallation: decision.requiresInstallation,
+        reason: decision.reason,
+        initialStep: decision.initialStep,
+        currentDomain: decision.currentDomain,
+        registeredDomain: decision.registeredDomain,
+        domainMismatch: decision.domainMismatch,
+        hasAdminAccount: report.summary.hasAdminAccount,
+        latestMigrationVersion: LATEST_MIGRATION_VERSION,
+        appliedMigrations: report.summary.appliedMigrations,
+        pendingMigrations: decision.pendingMigrations,
+        // NEVER emit publicConfig on domain mismatch so a new domain never inherits old Supabase
+        ...(!decision.domainMismatch && !decision.requiresInstallation
+          ? {
+              publicConfig: {
+                url: ctx.supabaseUrl,
+                publishableKey: ctx.supabasePublishableKey,
+              },
+            }
+          : {}),
+      };
+
+      if (!payload.requiresInstallation && report.connected) {
+        cachedReadyByDomain.set(normDomain, {
+          payload,
+          expiresAt: Date.now() + READY_STATUS_CACHE_TTL_MS,
+        });
+      } else {
+        cachedReadyByDomain.delete(normDomain);
+      }
+
+      return payload;
     };
 
     const promise = runProbe();
-    inFlightStatusPromise = promise;
+    inFlightStatusByDomain.set(normDomain, promise);
     try {
       return await promise;
     } finally {
-      if (inFlightStatusPromise === promise) {
-        inFlightStatusPromise = null;
+      if (inFlightStatusByDomain.get(normDomain) === promise) {
+        inFlightStatusByDomain.delete(normDomain);
       }
     }
   }
 
   app.get('/api/system/status', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    const domain = extractCanonicalDomainFromReq(req);
     const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
-    const payload = await computeSystemStatus(forceFresh);
+    const payload = await computeSystemStatusForDomain(domain, forceFresh);
     res.json(payload);
   });
 
-  // Synchronous frontend bootstrap script so React knows Supabase readiness on frame 0
-  // without ever showing a "Checking Database Connection" popup on page refresh.
-  app.get('/api/system/bootstrap.js', async (_req, res) => {
+  // Synchronous frontend bootstrap script so React knows installation & Supabase readiness
+  // on frame 0 without ever showing a "Checking Database Connection" popup on page refresh.
+  app.get('/api/system/bootstrap.js', async (req, res) => {
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
-    const payload = await computeSystemStatus(false);
+    const domain = extractCanonicalDomainFromReq(req);
+    const payload = await computeSystemStatusForDomain(domain, false);
     const serialized = JSON.stringify(payload)
       .replace(/</g, '\\u003c')
       .replace(/>/g, '\\u003e')
@@ -875,11 +1035,473 @@ async function startServer() {
     res.send(`window.__TB_SYSTEM_STATUS__=${serialized};`);
   });
 
-  function requireSupabaseConfigured(_req: Request, res: Response, next: NextFunction): void {
-    if (!isSupabaseEnvFullyConfigured() || !supabaseAdmin) {
+  // Guard helper: blocks installer endpoints once installation is locked for this domain
+  async function assertInstallerUnlockedForDomain(req: Request, res: Response): Promise<{
+    ok: boolean;
+    canonicalDomain: string;
+  }> {
+    const canonicalDomain = extractCanonicalDomainFromReq(req);
+    const status = await computeSystemStatusForDomain(canonicalDomain, false);
+    if (!status.requiresInstallation && !status.domainMismatch) {
+      res.status(403).json({
+        error: 'Installation is already completed and locked for this domain.',
+        code: 'INSTALLATION_LOCKED',
+      });
+      return { ok: false, canonicalDomain };
+    }
+    return { ok: true, canonicalDomain };
+  }
+
+  // Step 2: Validate Supabase Public URL + Publishable/Anon Key (NEVER asks for Service Role Key)
+  app.post('/api/installer/validate-credentials', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const guard = await assertInstallerUnlockedForDomain(req, res);
+    if (!guard.ok) return;
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const credCheck = validateSupabasePublicCredentials({
+      supabaseUrl: body.supabaseUrl,
+      supabasePublishableKey: body.supabasePublishableKey,
+    });
+    if (!credCheck.ok) {
+      res.status(400).json({ error: credCheck.error, field: credCheck.field });
+      return;
+    }
+
+    const ping = await testSupabaseReachability(
+      credCheck.supabaseUrl,
+      credCheck.supabasePublishableKey
+    );
+    if (!ping.ok) {
+      res.status(400).json({ error: ping.error, field: 'supabaseUrl' });
+      return;
+    }
+
+    setInstallerDraft(guard.canonicalDomain, {
+      supabaseUrl: credCheck.supabaseUrl,
+      supabasePublishableKey: credCheck.supabasePublishableKey,
+      canonicalDomain: guard.canonicalDomain,
+      verificationPassed: false,
+    });
+
+    res.json({
+      ok: true,
+      canonicalDomain: guard.canonicalDomain,
+      supabaseUrl: credCheck.supabaseUrl,
+      latencyMs: ping.latencyMs,
+    });
+  });
+
+  // Step 3: Serve the single version-controlled Consolidated SQL installation script
+  app.get('/api/installer/sql', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const guard = await assertInstallerUnlockedForDomain(req, res);
+    if (!guard.ok) return;
+
+    const bundle = buildConsolidatedInstallSql();
+    res.json({
+      latestVersion: bundle.latestVersion,
+      includedVersions: bundle.includedVersions,
+      migrationCount: bundle.migrationCount,
+      generatedAt: bundle.generatedAt,
+      migrations: SUPABASE_MIGRATIONS.map((m) => ({
+        version: m.version,
+        name: m.name,
+        description: m.description,
+        releasedAt: m.releasedAt,
+        tablesIntroduced: m.tablesIntroduced,
+      })),
+      sql: bundle.sql,
+    });
+  });
+
+  // Step 4: TEST DATABASE CONNECTION — real live Supabase table, column, object, RLS & migration verification
+  app.post('/api/installer/test-connection', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const guard = await assertInstallerUnlockedForDomain(req, res);
+    if (!guard.ok) return;
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const draft = getInstallerDraft(guard.canonicalDomain);
+    const rawUrl =
+      typeof body.supabaseUrl === 'string' && body.supabaseUrl.trim()
+        ? body.supabaseUrl
+        : draft?.supabaseUrl || '';
+    const rawKey =
+      typeof body.supabasePublishableKey === 'string' && body.supabasePublishableKey.trim()
+        ? body.supabasePublishableKey
+        : draft?.supabasePublishableKey || '';
+
+    const credCheck = validateSupabasePublicCredentials({
+      supabaseUrl: rawUrl,
+      supabasePublishableKey: rawKey,
+    });
+    if (!credCheck.ok) {
+      res.status(400).json({ error: credCheck.error, field: credCheck.field });
+      return;
+    }
+
+    // Only reuse server service_role if it belongs to the exact same project URL
+    const sameEnvProject =
+      Boolean(supabaseAdmin) &&
+      normalizeCanonicalDomain(credCheck.supabaseUrl) === normalizeCanonicalDomain(SUPABASE_URL);
+
+    const report: LiveVerificationReport = await runLiveDatabaseVerification({
+      supabaseUrl: credCheck.supabaseUrl,
+      supabasePublishableKey: credCheck.supabasePublishableKey,
+      serviceRoleClient: sameEnvProject ? supabaseAdmin : null,
+    });
+
+    // Reject if the target Supabase DB is already locked to a DIFFERENT canonical domain
+    if (
+      report.summary.registryLocked &&
+      report.summary.registryDomain &&
+      !domainsMatch(guard.canonicalDomain, report.summary.registryDomain)
+    ) {
+      res.status(409).json({
+        error: `This Supabase database is already registered to another domain (${report.summary.registryDomain}). Create and connect a dedicated Supabase project for ${guard.canonicalDomain}.`,
+        report,
+      });
+      return;
+    }
+
+    setInstallerDraft(guard.canonicalDomain, {
+      supabaseUrl: credCheck.supabaseUrl,
+      supabasePublishableKey: credCheck.supabasePublishableKey,
+      canonicalDomain: guard.canonicalDomain,
+      verifiedAt: report.checkedAt,
+      verificationPassed: report.readyForAdminSetup,
+      adminCreated: report.summary.hasAdminAccount,
+    });
+
+    res.json({ report });
+  });
+
+  // Step 5: CREATE YOUR ADMIN ACCOUNT (Supabase Auth identity + atomic locked admin_accounts bootstrap)
+  app.post('/api/installer/create-admin', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const guard = await assertInstallerUnlockedForDomain(req, res);
+    if (!guard.ok) return;
+
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkLoginRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many requests. Please wait a few minutes.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const confirmPassword =
+      typeof body.confirmPassword === 'string' ? body.confirmPassword : '';
+    const check = validateAdminCredentialsInput(body.username, body.password);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    if (confirmPassword !== check.password) {
+      res.status(400).json({ error: 'Passwords do not match.' });
+      return;
+    }
+
+    const draft = getInstallerDraft(guard.canonicalDomain);
+    const rawUrl =
+      typeof body.supabaseUrl === 'string' && body.supabaseUrl.trim()
+        ? body.supabaseUrl
+        : draft?.supabaseUrl || '';
+    const rawKey =
+      typeof body.supabasePublishableKey === 'string' && body.supabasePublishableKey.trim()
+        ? body.supabasePublishableKey
+        : draft?.supabasePublishableKey || '';
+
+    const credCheck = validateSupabasePublicCredentials({
+      supabaseUrl: rawUrl,
+      supabasePublishableKey: rawKey,
+    });
+    if (!credCheck.ok) {
+      res.status(400).json({ error: credCheck.error });
+      return;
+    }
+
+    const sameEnvProject =
+      Boolean(supabaseAdmin) &&
+      normalizeCanonicalDomain(credCheck.supabaseUrl) === normalizeCanonicalDomain(SUPABASE_URL);
+
+    // Always verify DB state live before permitting first admin creation
+    const liveReport = await runLiveDatabaseVerification({
+      supabaseUrl: credCheck.supabaseUrl,
+      supabasePublishableKey: credCheck.supabasePublishableKey,
+      serviceRoleClient: sameEnvProject ? supabaseAdmin : null,
+    });
+
+    if (!liveReport.readyForAdminSetup) {
+      res.status(400).json({
+        error:
+          'Database verification must pass before creating the administrator account. Run TEST DATABASE CONNECTION first.',
+      });
+      return;
+    }
+
+    if (liveReport.summary.hasAdminAccount || liveReport.summary.registryLocked) {
+      res.status(403).json({
+        error:
+          'An administrator account is already registered for this database. Unauthorized admin registration is blocked.',
+      });
+      return;
+    }
+
+    const publicClient = createPublicSupabaseClient(
+      credCheck.supabaseUrl,
+      credCheck.supabasePublishableKey
+    );
+    if (!publicClient) {
+      res.status(400).json({ error: 'Could not initialize Supabase client.' });
+      return;
+    }
+
+    // Attempt to provision a matching Supabase Auth administrator identity when available
+    let authUserId: string | null = null;
+    const sanitizedLocalEmail = `${check.username
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]/g, '')}@admin.${guard.canonicalDomain.replace(/[^a-z0-9.-]/g, '') || 'toolbazaar.local'}`;
+    const validAuthEmail = sanitizedLocalEmail.includes('.')
+      ? sanitizedLocalEmail
+      : `${check.username.toLowerCase().replace(/[^a-z0-9]/g, '')}@admin.toolbazaar.app`;
+
+    try {
+      if (sameEnvProject && supabaseAdmin) {
+        const { data: createdAuth } = await supabaseAdmin.auth.admin.createUser({
+          email: validAuthEmail,
+          password: check.password,
+          email_confirm: true,
+          user_metadata: {
+            full_name: check.username,
+            admin_username: check.username,
+          },
+          app_metadata: {
+            role: 'super_admin',
+            installation_domain: guard.canonicalDomain,
+          },
+        });
+        if (createdAuth?.user?.id) {
+          authUserId = createdAuth.user.id;
+        }
+      } else {
+        const { data: signedUp } = await publicClient.auth.signUp({
+          email: validAuthEmail,
+          password: check.password,
+          options: {
+            data: {
+              full_name: check.username,
+              admin_username: check.username,
+            },
+          },
+        });
+        if (signedUp?.user?.id) {
+          authUserId = signedUp.user.id;
+        }
+      }
+    } catch {
+      // Supabase Auth signup may be restricted by email-domain settings; continue with atomic DB RPC
+    }
+
+    // Atomically hash password inside PostgreSQL (pgcrypto bcrypt) and lock against duplicate creation
+    const rpcClient = sameEnvProject && supabaseAdmin ? supabaseAdmin : publicClient;
+    const { data: bootstrapData, error: bootstrapErr } = await rpcClient.rpc(
+      'tb_bootstrap_first_admin',
+      {
+        p_username: check.username,
+        p_password: check.password,
+        p_auth_user_id: authUserId,
+        p_domain: guard.canonicalDomain,
+      }
+    );
+
+    if (bootstrapErr || !bootstrapData) {
+      const msg = sanitizeDiagnosticMessage(
+        bootstrapErr?.message || 'Could not create administrator account in Supabase.'
+      );
+      const status = /already exists|locked/i.test(msg) ? 403 : 400;
+      res.status(status).json({ error: msg });
+      return;
+    }
+
+    const token = createAdminToken(check.username, ADMIN_SESSION_SECRET);
+    setInstallerDraft(guard.canonicalDomain, {
+      supabaseUrl: credCheck.supabaseUrl,
+      supabasePublishableKey: credCheck.supabasePublishableKey,
+      canonicalDomain: guard.canonicalDomain,
+      verifiedAt: liveReport.checkedAt,
+      verificationPassed: true,
+      adminCreated: true,
+      adminUsername: check.username,
+    });
+
+    invalidateInstallationStatusCache();
+    res.status(201).json({
+      ok: true,
+      token,
+      username: check.username,
+      role: 'super_admin',
+      supabaseAuthLinked: Boolean(authUserId),
+    });
+  });
+
+  // Step 6 helper: Authenticated media upload for Logo / Favicon during final installation step
+  app.post('/api/installer/upload-media', requireAdminAuth, async (req, res) => {
+    const guard = await assertInstallerUnlockedForDomain(req, res);
+    if (!guard.ok) return;
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const saved = await persistValidatedImage('logos', body.dataBase64);
+    if (!saved.ok) {
+      res.status(saved.status).json({ error: saved.error });
+      return;
+    }
+    res.status(201).json({ url: saved.url });
+  });
+
+  // Step 6: COMPLETE INSTALLATION — save website branding, lock installation_registry & persist domain
+  app.post('/api/installer/complete', requireAdminAuth, async (req: AdminAuthedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const guard = await assertInstallerUnlockedForDomain(req, res);
+    if (!guard.ok) return;
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const draft = getInstallerDraft(guard.canonicalDomain);
+    const rawUrl =
+      typeof body.supabaseUrl === 'string' && body.supabaseUrl.trim()
+        ? body.supabaseUrl
+        : draft?.supabaseUrl || '';
+    const rawKey =
+      typeof body.supabasePublishableKey === 'string' && body.supabasePublishableKey.trim()
+        ? body.supabasePublishableKey
+        : draft?.supabasePublishableKey || '';
+
+    const credCheck = validateSupabasePublicCredentials({
+      supabaseUrl: rawUrl,
+      supabasePublishableKey: rawKey,
+    });
+    if (!credCheck.ok) {
+      res.status(400).json({ error: credCheck.error });
+      return;
+    }
+
+    const siteName = cleanText(body.siteName, DEFAULT_SITE_SETTINGS.siteName, 60);
+    const siteTitle = cleanText(
+      body.siteTitle,
+      `${siteName} — Premium Tools & Digital Products`,
+      120
+    );
+    const siteDescription = cleanText(
+      body.siteDescription,
+      DEFAULT_SITE_SETTINGS.siteDescription || '',
+      280
+    );
+    const rawLogo = typeof body.logoUrl === 'string' ? body.logoUrl.trim() : '';
+    const rawFavicon = typeof body.faviconUrl === 'string' ? body.faviconUrl.trim() : '';
+    const logoUrl = rawLogo ? sanitizeSafeMediaUrl(rawLogo) : undefined;
+    const faviconUrl = rawFavicon ? sanitizeSafeMediaUrl(rawFavicon) : undefined;
+
+    if (rawLogo && !logoUrl) {
+      res.status(400).json({ error: 'Website Logo URL must start with https:// or /' });
+      return;
+    }
+    if (rawFavicon && !faviconUrl) {
+      res.status(400).json({ error: 'Website Favicon URL must start with https:// or /' });
+      return;
+    }
+
+    const sameEnvProject =
+      Boolean(supabaseAdmin) &&
+      normalizeCanonicalDomain(credCheck.supabaseUrl) === normalizeCanonicalDomain(SUPABASE_URL);
+    const publicClient = createPublicSupabaseClient(
+      credCheck.supabaseUrl,
+      credCheck.supabasePublishableKey
+    );
+    const rpcClient = sameEnvProject && supabaseAdmin ? supabaseAdmin : publicClient;
+    if (!rpcClient) {
+      res.status(400).json({ error: 'Could not initialize Supabase client.' });
+      return;
+    }
+
+    const { error: completeErr } = await rpcClient.rpc('tb_complete_installation', {
+      p_domain: guard.canonicalDomain,
+      p_site_name: siteName,
+      p_site_title: siteTitle,
+      p_site_description: siteDescription,
+      p_logo_url: logoUrl ?? null,
+      p_favicon_url: faviconUrl ?? null,
+      p_migration_version: LATEST_MIGRATION_VERSION,
+      p_admin_username: req.adminUsername || draft?.adminUsername || null,
+    });
+
+    if (completeErr) {
+      res.status(400).json({
+        error: sanitizeDiagnosticMessage(
+          completeErr.message || 'Could not finalize installation in Supabase.'
+        ),
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const diskResult = writePersistedInstallationRecord({
+      installed: true,
+      locked: true,
+      canonicalDomain: guard.canonicalDomain,
+      supabaseUrl: credCheck.supabaseUrl,
+      supabasePublishableKey: credCheck.supabasePublishableKey,
+      installedMigrationVersion: LATEST_MIGRATION_VERSION,
+      adminConfigured: true,
+      adminUsername: req.adminUsername || draft?.adminUsername,
+      installedAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    clearInstallerDraft(guard.canonicalDomain);
+    invalidateInstallationStatusCache();
+
+    memoryStore.settings = {
+      ...memoryStore.settings,
+      siteName,
+      siteTitle,
+      siteDescription,
+      logoUrl,
+      faviconUrl,
+      updatedAt: nowIso,
+    };
+
+    res.json({
+      ok: true,
+      canonicalDomain: guard.canonicalDomain,
+      installedMigrationVersion: LATEST_MIGRATION_VERSION,
+      persistedToDisk: diskResult.persistedToDisk,
+      persistenceWarning: diskResult.warning,
+      settings: memoryStore.settings,
+      publicConfig: {
+        url: credCheck.supabaseUrl,
+        publishableKey: credCheck.supabasePublishableKey,
+      },
+    });
+  });
+
+  function requireSupabaseConfigured(req: Request, res: Response, next: NextFunction): void {
+    // Allow authenticated admin health/auth routes even if DB is degraded so admin can diagnose (TEST 10)
+    if (
+      req.path === '/system-health' ||
+      req.path === '/system-health/resolve-error' ||
+      req.path === '/login' ||
+      req.path === '/status' ||
+      req.path === '/session'
+    ) {
+      next();
+      return;
+    }
+    const domain = extractCanonicalDomainFromReq(req);
+    const ctx = resolveDomainClients(domain);
+    if (!ctx.publicClient && !supabaseAdmin) {
       res.status(503).json({
-        error: 'Supabase database connection is required before activating this store.',
-        code: 'SUPABASE_NOT_CONFIGURED',
+        error: 'Service temporarily unavailable.',
+        code: 'SERVICE_UNAVAILABLE',
       });
       return;
     }
@@ -961,22 +1583,36 @@ async function startServer() {
     });
   });
 
-  // Public site settings endpoint (works with Supabase or server memory)
-  app.get('/api/site-settings', async (_req, res) => {
+  // Public site settings endpoint (works with domain-resolved Supabase or server memory)
+  app.get('/api/site-settings', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    const domain = extractCanonicalDomainFromReq(req);
+    const ctx = resolveDomainClients(domain);
+    const client = ctx.serviceClient ?? ctx.publicClient;
     try {
-      const settings = await fetchSiteSettingsAuthoritative();
+      const settings = await fetchSiteSettingsAuthoritative(client);
       res.json({ settings });
-    } catch {
+    } catch (err) {
+      void recordSystemError({
+        severity: 'warning',
+        category: 'database_query',
+        source: 'site_settings',
+        message: err,
+        domain,
+        supabaseAdmin: ctx.serviceClient,
+      });
       res.json({ settings: memoryStore.settings });
     }
   });
 
   // Public active payment gateways endpoint
-  app.get('/api/payment-gateways', async (_req, res) => {
+  app.get('/api/payment-gateways', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (supabaseAdmin) {
-      const { data, error } = await supabaseAdmin
+    const domain = extractCanonicalDomainFromReq(req);
+    const ctx = resolveDomainClients(domain);
+    const client = ctx.serviceClient ?? ctx.publicClient;
+    if (client) {
+      const { data, error } = await client
         .from('payment_gateways')
         .select(
           'id, name, account_title, account_number, currency, instructions, qr_code_url, is_active, sort_order'
@@ -988,6 +1624,16 @@ async function startServer() {
           gateways: (data as DbPaymentGatewayRow[]).map(mapPaymentGatewayRow),
         });
         return;
+      }
+      if (error) {
+        void recordSystemError({
+          severity: 'warning',
+          category: 'database_query',
+          source: 'payment_gateways',
+          message: error.message || 'Failed to read payment_gateways.',
+          domain,
+          supabaseAdmin: ctx.serviceClient,
+        });
       }
     }
     res.json({
@@ -1719,9 +2365,13 @@ async function startServer() {
       typeof req.query.toolId === 'string' ? req.query.toolId.trim() : '';
     const verifiedUser = await resolveVerifiedUserFromReq(req);
 
+    const domain = extractCanonicalDomainFromReq(req);
+    const ctx = resolveDomainClients(domain);
+    const client = ctx.serviceClient ?? ctx.publicClient;
+
     let allRows: ProductReview[] = [];
-    if (supabaseAdmin) {
-      let query = supabaseAdmin
+    if (client) {
+      let query = client
         .from('product_reviews')
         .select(
           'id, tool_id, order_id, user_id, author_name, author_email, rating, comment, screenshot_url, review_date, status, source, verified, created_at'
@@ -1738,6 +2388,16 @@ async function startServer() {
       if (!error && data) {
         allRows = (data as DbReviewRow[]).map(mapReviewRow);
       } else {
+        if (error) {
+          void recordSystemError({
+            severity: 'warning',
+            category: 'database_query',
+            source: 'reviews',
+            message: error.message || 'Failed to read product_reviews.',
+            domain,
+            supabaseAdmin: ctx.serviceClient,
+          });
+        }
         allRows = memoryStore.reviews;
       }
     } else {
@@ -1964,36 +2624,56 @@ async function startServer() {
   // ADMIN AUTHENTICATION ENDPOINTS (100% Supabase public.admin_accounts backed)
   // ==========================================================================
 
-  app.get('/api/admin/status', async (_req, res) => {
+  app.get('/api/admin/status', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!supabaseAdmin) {
-      res.status(503).json({ error: 'Supabase database connection is required.' });
-      return;
-    }
+    const domain = extractCanonicalDomainFromReq(req);
+    const ctx = resolveDomainClients(domain);
 
-    const { data, error } = await supabaseAdmin
-      .from('admin_accounts')
-      .select('id')
-      .limit(1);
+    if (ctx.serviceClient) {
+      const { data, error } = await ctx.serviceClient
+        .from('admin_accounts')
+        .select('id')
+        .limit(1);
 
-    if (error) {
-      const outcome = classifySupabaseTableProbeError(error);
-      if (outcome === 'missing_table') {
-        res.status(503).json({
-          error: 'Supabase admin_accounts table has not been created yet. Run schema.sql first.',
-          code: 'MISSING_TABLES',
-        });
+      if (error) {
+        const outcome = classifySupabaseTableProbeError(error);
+        if (outcome === 'missing_table') {
+          res.status(503).json({
+            error: 'Supabase admin_accounts table has not been created yet. Run schema.sql first.',
+            code: 'MISSING_TABLES',
+          });
+          return;
+        }
+        res.status(503).json({ error: 'Unable to check admin account status in Supabase.' });
         return;
       }
-      res.status(503).json({ error: 'Unable to check admin account status in Supabase.' });
+
+      res.json({
+        needsSetup: !data || data.length === 0,
+        envConfigured: false,
+        supabaseAdminConnected: true,
+      });
       return;
     }
 
-    res.json({
-      needsSetup: !data || data.length === 0,
-      envConfigured: false,
-      supabaseAdminConnected: true,
-    });
+    if (ctx.supabaseUrl && ctx.supabasePublishableKey) {
+      const report = await runLiveDatabaseVerification({
+        supabaseUrl: ctx.supabaseUrl,
+        supabasePublishableKey: ctx.supabasePublishableKey,
+      });
+      if (!report.connected) {
+        res.status(503).json({ error: 'Supabase database connection is currently unreachable.' });
+        return;
+      }
+      res.json({
+        needsSetup: !report.summary.hasAdminAccount,
+        envConfigured: false,
+        supabaseAdminConnected: false,
+      });
+      return;
+    }
+
+    res.status(503).json({ error: 'Supabase database connection is required.' });
   });
 
   // One-time atomic first-run admin claim stored securely hashed in Supabase public.admin_accounts
@@ -2058,11 +2738,6 @@ async function startServer() {
 
   app.post('/api/admin/login', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!supabaseAdmin) {
-      res.status(503).json({ error: 'Supabase database connection is required.' });
-      return;
-    }
-
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkLoginRateLimit(clientIp)) {
       res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes.' });
@@ -2077,25 +2752,57 @@ async function startServer() {
       return;
     }
 
-    const stored = await getStoredAdminAccount();
-    if (!stored) {
-      res.status(409).json({ error: 'Admin setup is required before signing in.' });
+    const domain = extractCanonicalDomainFromReq(req);
+    const ctx = resolveDomainClients(domain);
+
+    // Path 1: Try server-verified Supabase RPC (works with pgcrypto bcrypt even without service_role key!)
+    const rpcClient = ctx.serviceClient ?? ctx.publicClient;
+    if (rpcClient) {
+      try {
+        const { data: rpcRes, error: rpcErr } = await rpcClient.rpc('tb_verify_admin_login', {
+          p_username: username,
+          p_password: password,
+        });
+        if (!rpcErr && rpcRes && typeof rpcRes === 'object' && (rpcRes as { ok?: boolean }).ok) {
+          const verifiedUser = String((rpcRes as { username?: string }).username || username);
+          const token = createAdminToken(verifiedUser, ADMIN_SESSION_SECRET);
+          res.json({
+            token,
+            username: verifiedUser,
+            supabaseAdminConnected: Boolean(ctx.serviceClient),
+          });
+          return;
+        }
+      } catch {
+        // Fall through to legacy scrypt verification when serviceRole is available
+      }
+    }
+
+    // Path 2: Legacy scrypt password_hash verification via service_role client
+    if (ctx.serviceClient) {
+      const stored = await getStoredAdminAccount();
+      if (!stored) {
+        res.status(409).json({ error: 'Admin setup is required before signing in.' });
+        return;
+      }
+
+      const userOk = safeEqualStrings(username.toLowerCase(), stored.username.toLowerCase());
+      const passOk = verifyPassword(password, stored.passwordHash);
+      if (!userOk || !passOk) {
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+
+      const token = createAdminToken(stored.username, ADMIN_SESSION_SECRET);
+      res.json({
+        token,
+        username: stored.username,
+        supabaseAdminConnected: true,
+      });
       return;
     }
 
-    const userOk = safeEqualStrings(username.toLowerCase(), stored.username.toLowerCase());
-    const passOk = verifyPassword(password, stored.passwordHash);
-    if (!userOk || !passOk) {
-      res.status(401).json({ error: 'Invalid username or password.' });
-      return;
-    }
-
-    const token = createAdminToken(stored.username, ADMIN_SESSION_SECRET);
-    res.json({
-      token,
-      username: stored.username,
-      supabaseAdminConnected: true,
-    });
+    res.status(401).json({ error: 'Invalid username or password.' });
   });
 
   // Real-time Admin Username / Password update stored hashed in Supabase public.admin_accounts
@@ -2168,6 +2875,102 @@ async function startServer() {
   });
 
   // ==========================================================================
+  // ADMIN-ONLY REAL-TIME SYSTEM HEALTH, MIGRATIONS & ERROR DIAGNOSTICS
+  // Strictly protected by requireAdminAuth — zero public exposure!
+  // ==========================================================================
+  app.get('/api/admin/system-health', requireAdminAuth, async (req: AdminAuthedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const currentDomain = extractCanonicalDomainFromReq(req);
+    const ctx = resolveDomainClients(currentDomain);
+
+    let report: LiveVerificationReport;
+    if (ctx.supabaseUrl && ctx.supabasePublishableKey) {
+      report = await runLiveDatabaseVerification({
+        supabaseUrl: ctx.supabaseUrl,
+        supabasePublishableKey: ctx.supabasePublishableKey,
+        serviceRoleClient: ctx.serviceClient,
+      });
+    } else {
+      report = await runLiveDatabaseVerification({
+        supabaseUrl: '',
+        supabasePublishableKey: '',
+      });
+    }
+
+    if (!report.connected) {
+      await recordSystemError({
+        severity: 'critical',
+        category: 'database_connection',
+        source: 'admin_health_check',
+        message: report.errorMessage || 'Supabase connection unreachable during live health check.',
+        details: { currentDomain, source: ctx.source },
+        domain: currentDomain,
+        supabaseAdmin: ctx.serviceClient,
+      });
+    }
+
+    const upgradeBundle = buildPendingMigrationsSql(report.summary.appliedMigrations);
+    const errorLogs = await fetchSystemErrorLogs(ctx.serviceClient, 50);
+
+    // Mask URL host safely (never expose keys or secrets!)
+    const supabaseHost = ctx.supabaseUrl ? normalizeCanonicalDomain(ctx.supabaseUrl) : null;
+
+    res.json({
+      checkedAt: report.checkedAt,
+      currentDomain,
+      registeredDomain:
+        report.summary.registryDomain || ctx.persistedRecord?.canonicalDomain || currentDomain,
+      installationLocked: Boolean(
+        report.summary.registryLocked || ctx.persistedRecord?.locked
+      ),
+      configSource: ctx.source,
+      supabaseHost,
+      serviceRoleConfigured: Boolean(ctx.serviceClient),
+      connected: report.connected,
+      overallStatus: !report.connected
+        ? 'failed'
+        : report.ok
+          ? 'healthy'
+          : 'needs_attention',
+      report,
+      migrations: {
+        latestVersion: LATEST_MIGRATION_VERSION,
+        appliedVersions: report.summary.appliedMigrations,
+        pendingVersions: report.summary.pendingMigrations,
+        allMigrations: SUPABASE_MIGRATIONS.map((m) => ({
+          version: m.version,
+          name: m.name,
+          description: m.description,
+          releasedAt: m.releasedAt,
+          rollbackGuidance: m.rollbackGuidance,
+          applied: report.summary.appliedMigrations.includes(m.version),
+        })),
+        upgradeSql:
+          upgradeBundle.pendingMigrations.length > 0 ? upgradeBundle.sql : null,
+      },
+      errorLogs,
+      unresolvedErrorCount: errorLogs.filter((e) => !e.resolved).length,
+    });
+  });
+
+  app.post(
+    '/api/admin/system-health/resolve-error',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const errorId = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+      if (!errorId) {
+        res.status(400).json({ error: 'Error ID is required.' });
+        return;
+      }
+      const domain = extractCanonicalDomainFromReq(req);
+      const ctx = resolveDomainClients(domain);
+      await markSystemErrorResolved(errorId, ctx.serviceClient);
+      res.json({ ok: true, id: errorId });
+    }
+  );
+
+  // ==========================================================================
   // PROTECTED ADMIN CRUD ENDPOINTS
   // ==========================================================================
 
@@ -2176,7 +2979,14 @@ async function startServer() {
     try {
       const data = await fetchAdminOverviewData();
       res.json(data);
-    } catch {
+    } catch (err) {
+      await recordSystemError({
+        severity: 'error',
+        category: 'database_query',
+        source: 'admin_overview',
+        message: err,
+        supabaseAdmin,
+      });
       res.status(500).json({ error: 'Failed to load admin dashboard data.' });
     }
   });
@@ -2184,10 +2994,33 @@ async function startServer() {
   // 1. SITE SETTINGS
   app.put('/api/admin/settings', requireAdminAuth, async (req, res) => {
     const body = req.body as Record<string, unknown>;
+    const rawLogo = typeof body.logoUrl === 'string' ? body.logoUrl.trim() : '';
+    const rawFavicon = typeof body.faviconUrl === 'string' ? body.faviconUrl.trim() : '';
+    const logoUrl = rawLogo ? sanitizeSafeMediaUrl(rawLogo) : undefined;
+    const faviconUrl = rawFavicon ? sanitizeSafeMediaUrl(rawFavicon) : undefined;
+    if (rawLogo && !logoUrl) {
+      res.status(400).json({ error: 'Logo URL must start with https:// or /' });
+      return;
+    }
+    if (rawFavicon && !faviconUrl) {
+      res.status(400).json({ error: 'Favicon URL must start with https:// or /' });
+      return;
+    }
+
+    const siteName = cleanText(body.siteName, DEFAULT_SITE_SETTINGS.siteName, 60);
+    const siteTagline = cleanText(body.siteTagline, DEFAULT_SITE_SETTINGS.siteTagline, 120);
     const nextSettings: SiteSettings = {
       id: 'main',
-      siteName: cleanText(body.siteName, DEFAULT_SITE_SETTINGS.siteName, 60),
-      siteTagline: cleanText(body.siteTagline, DEFAULT_SITE_SETTINGS.siteTagline, 120),
+      siteName,
+      siteTagline,
+      siteTitle: cleanText(body.siteTitle, `${siteName} — ${siteTagline}`, 120),
+      siteDescription: cleanText(
+        body.siteDescription,
+        DEFAULT_SITE_SETTINGS.siteDescription || '',
+        280
+      ),
+      logoUrl,
+      faviconUrl,
       supportEmail: cleanText(body.supportEmail, DEFAULT_SITE_SETTINGS.supportEmail, 120),
       vipCouponCode: cleanText(body.vipCouponCode, DEFAULT_SITE_SETTINGS.vipCouponCode, 32).toUpperCase(),
       vipCouponText: cleanText(body.vipCouponText, DEFAULT_SITE_SETTINGS.vipCouponText, 220),
@@ -2195,11 +3028,15 @@ async function startServer() {
     };
 
     if (supabaseAdmin) {
-      const { error } = await supabaseAdmin.from('site_settings').upsert(
+      const extendedRes = await supabaseAdmin.from('site_settings').upsert(
         {
           id: 'main',
           site_name: nextSettings.siteName,
           site_tagline: nextSettings.siteTagline,
+          site_title: nextSettings.siteTitle,
+          site_description: nextSettings.siteDescription,
+          logo_url: nextSettings.logoUrl ?? null,
+          favicon_url: nextSettings.faviconUrl ?? null,
           support_email: nextSettings.supportEmail,
           vip_coupon_code: nextSettings.vipCouponCode,
           vip_coupon_text: nextSettings.vipCouponText,
@@ -2207,9 +3044,32 @@ async function startServer() {
         },
         { onConflict: 'id' }
       );
-      if (error) {
-        res.status(400).json({ error: 'Could not save site settings to Supabase.' });
-        return;
+
+      if (extendedRes.error) {
+        // Fallback to V1 core columns if V2 migration has not been applied yet
+        const legacyRes = await supabaseAdmin.from('site_settings').upsert(
+          {
+            id: 'main',
+            site_name: nextSettings.siteName,
+            site_tagline: nextSettings.siteTagline,
+            support_email: nextSettings.supportEmail,
+            vip_coupon_code: nextSettings.vipCouponCode,
+            vip_coupon_text: nextSettings.vipCouponText,
+            updated_at: nextSettings.updatedAt,
+          },
+          { onConflict: 'id' }
+        );
+        if (legacyRes.error) {
+          await recordSystemError({
+            severity: 'error',
+            category: 'database_query',
+            source: 'admin_settings',
+            message: legacyRes.error.message,
+            supabaseAdmin,
+          });
+          res.status(400).json({ error: 'Could not save site settings to Supabase.' });
+          return;
+        }
       }
     }
 
@@ -3546,8 +4406,8 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`ToolBazaar server running on http://0.0.0.0:${PORT}`);
-    // Pre-warm Supabase status silently in the background so first page load is instant
-    void computeSystemStatus(true).catch(() => {});
+    // Pre-warm default domain status silently in background so first page load is instant
+    void computeSystemStatusForDomain('localhost', true).catch(() => {});
   });
 }
 

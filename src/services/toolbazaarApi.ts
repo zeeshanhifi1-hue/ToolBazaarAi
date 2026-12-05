@@ -43,7 +43,19 @@ export interface StoreSnapshot {
 
 export async function fetchSiteSettingsFromDb(): Promise<SiteSettings | null> {
   if (!supabase) return null;
-  const { data, error } = await supabase
+  const extended = await supabase
+    .from('site_settings')
+    .select(
+      'id, site_name, site_tagline, site_title, site_description, logo_url, favicon_url, support_email, vip_coupon_code, vip_coupon_text, updated_at'
+    )
+    .eq('id', 'main')
+    .maybeSingle();
+
+  if (!extended.error && extended.data) {
+    return mapSiteSettingsRow(extended.data as DbSiteSettingsRow);
+  }
+
+  const legacy = await supabase
     .from('site_settings')
     .select(
       'id, site_name, site_tagline, support_email, vip_coupon_code, vip_coupon_text, updated_at'
@@ -51,8 +63,8 @@ export async function fetchSiteSettingsFromDb(): Promise<SiteSettings | null> {
     .eq('id', 'main')
     .maybeSingle();
 
-  if (error || !data) return null;
-  return mapSiteSettingsRow(data as DbSiteSettingsRow);
+  if (legacy.error || !legacy.data) return null;
+  return mapSiteSettingsRow(legacy.data as DbSiteSettingsRow);
 }
 
 export async function fetchCategoriesFromDb(): Promise<CategoryItem[] | null> {
