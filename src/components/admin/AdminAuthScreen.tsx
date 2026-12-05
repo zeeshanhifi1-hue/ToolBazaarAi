@@ -135,8 +135,9 @@ export function AdminAuthScreen({
                 <div className="rounded-2xl bg-[#7C3AED]/15 border border-[#C084FC]/30 px-3.5 py-2.5 text-xs text-[#E9D5FF] flex items-start gap-2.5">
                   <ShieldCheck className="w-4 h-4 text-[#C084FC] shrink-0 mt-0.5" />
                   <span>
-                    First-time setup: choose a secure username and password
-                    (minimum 8 characters) to lock and protect your Admin Panel.
+                    First-time setup: choose your admin username and password
+                    (minimum 8 characters). Credentials are encrypted and saved in real time inside your Supabase{' '}
+                    <code className="text-white font-mono">admin_accounts</code> table.
                   </span>
                 </div>
               )}

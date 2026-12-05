@@ -78,6 +78,16 @@ import {
   validateServerOrderPayment,
 } from './src/utils/checkoutLogic.ts';
 import { calculateDiscountPercent } from './src/utils/storeLogic.ts';
+import {
+  classifySupabaseTableProbeError,
+  evaluateSystemSetupState,
+  isLikelyServiceRoleKey,
+  isValidSupabaseUrl,
+  REQUIRED_SUPABASE_TABLES,
+  type RequiredSupabaseTable,
+  type SystemStatusPayload,
+  type TableProbeOutcome,
+} from './src/utils/supabaseSetupLogic.ts';
 import type {
   BrandKey,
   CategoryId,
@@ -123,14 +133,43 @@ const SUPABASE_URL = (
   ''
 ).trim();
 
+const SUPABASE_PUBLISHABLE_KEY = (
+  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+  process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+  process.env.SUPABASE_ANON_KEY ||
+  ''
+).trim();
+
 const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
 
 const supabaseAdmin: SupabaseClient | null =
-  SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY
+  isValidSupabaseUrl(SUPABASE_URL) && SUPABASE_SERVICE_ROLE_KEY
     ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
         auth: { persistSession: false, autoRefreshToken: false },
       })
     : null;
+
+function isSupabaseEnvFullyConfigured(): boolean {
+  return Boolean(
+    isValidSupabaseUrl(SUPABASE_URL) &&
+      SUPABASE_PUBLISHABLE_KEY &&
+      !isLikelyServiceRoleKey(SUPABASE_PUBLISHABLE_KEY) &&
+      SUPABASE_SERVICE_ROLE_KEY &&
+      supabaseAdmin
+  );
+}
+
+let cachedSchemaSql: string | null = null;
+function readSupabaseSchemaSql(): string {
+  if (cachedSchemaSql !== null) return cachedSchemaSql;
+  try {
+    const schemaPath = path.resolve(__dirname, 'supabase', 'schema.sql');
+    cachedSchemaSql = fs.readFileSync(schemaPath, 'utf8');
+    return cachedSchemaSql;
+  } catch {
+    return '-- Unable to read supabase/schema.sql on server.';
+  }
+}
 
 const VALID_CATEGORY_IDS = new Set<CategoryId>([
   'all',
@@ -349,32 +388,29 @@ function checkLoginRateLimit(ip: string): boolean {
   return true;
 }
 
-function getEnvAdminCredentials(): { username: string; password: string } | null {
-  const username = (process.env.ADMIN_USERNAME || '').trim();
-  const password = process.env.ADMIN_PASSWORD || '';
-  if (username.length >= 3 && password.length >= 8) {
-    return { username, password };
-  }
-  return null;
-}
-
 async function getStoredAdminAccount(): Promise<{
+  id: string;
   username: string;
   passwordHash: string;
 } | null> {
-  if (supabaseAdmin) {
-    const { data, error } = await supabaseAdmin
-      .from('admin_accounts')
-      .select('username, password_hash')
-      .order('created_at', { ascending: true })
-      .limit(1);
+  if (!supabaseAdmin) return null;
 
-    if (!error && data && data.length > 0) {
-      const row = data[0] as { username: string; password_hash: string };
-      return { username: row.username, passwordHash: row.password_hash };
-    }
+  const { data, error } = await supabaseAdmin
+    .from('admin_accounts')
+    .select('id, username, password_hash')
+    .order('created_at', { ascending: true })
+    .limit(1);
+
+  if (error || !data || data.length === 0) {
+    return null;
   }
-  return memoryStore.adminAccount;
+
+  const row = data[0] as { id: string; username: string; password_hash: string };
+  return {
+    id: String(row.id),
+    username: String(row.username),
+    passwordHash: String(row.password_hash),
+  };
 }
 
 function getInitials(name: string, email: string): string {
@@ -698,6 +734,171 @@ async function startServer() {
     res.status(200).json({ ok: true });
   });
 
+  // Live Supabase database connection & schema status probe (checked silently on backend).
+  // Never leaks secrets or service_role keys; returns schema.sql ONLY when tables are missing.
+  const READY_STATUS_CACHE_TTL_MS = 15_000;
+  let cachedReadyStatus: { payload: SystemStatusPayload; expiresAt: number } | null = null;
+  let inFlightStatusPromise: Promise<SystemStatusPayload> | null = null;
+
+  async function computeSystemStatus(forceFresh = false): Promise<SystemStatusPayload> {
+    if (!forceFresh && cachedReadyStatus && Date.now() < cachedReadyStatus.expiresAt) {
+      return cachedReadyStatus.payload;
+    }
+
+    if (!forceFresh && inFlightStatusPromise) {
+      return inFlightStatusPromise;
+    }
+
+    const runProbe = async (): Promise<SystemStatusPayload> => {
+      if (!isSupabaseEnvFullyConfigured() || !supabaseAdmin) {
+        cachedReadyStatus = null;
+        return evaluateSystemSetupState({
+          supabaseUrl: SUPABASE_URL,
+          supabasePublishableKey: SUPABASE_PUBLISHABLE_KEY,
+          supabaseServiceRoleKey: SUPABASE_SERVICE_ROLE_KEY,
+          tableOutcomes: null,
+          hasAdminAccount: false,
+        });
+      }
+
+      try {
+        const outcomes: Partial<Record<RequiredSupabaseTable, TableProbeOutcome>> = {};
+        let firstConnectionErrMsg: string | undefined;
+
+        await Promise.all(
+          REQUIRED_SUPABASE_TABLES.map(async (tableName) => {
+            try {
+              const { error } = await supabaseAdmin
+                .from(tableName)
+                .select('*', { head: true, count: 'exact' });
+              const outcome = classifySupabaseTableProbeError(error);
+              outcomes[tableName] = outcome;
+              if (outcome === 'connection_error' && !firstConnectionErrMsg && error?.message) {
+                firstConnectionErrMsg = error.message;
+              }
+            } catch (err) {
+              outcomes[tableName] = 'connection_error';
+              if (!firstConnectionErrMsg && err instanceof Error) {
+                firstConnectionErrMsg = err.message;
+              }
+            }
+          })
+        );
+
+        let hasAdminAccount = false;
+        if (outcomes.admin_accounts === 'ok') {
+          const { count, error: adminErr } = await supabaseAdmin
+            .from('admin_accounts')
+            .select('id', { head: true, count: 'exact' });
+          if (!adminErr && typeof count === 'number' && count > 0) {
+            hasAdminAccount = true;
+          }
+        }
+
+        const evaluation = evaluateSystemSetupState({
+          supabaseUrl: SUPABASE_URL,
+          supabasePublishableKey: SUPABASE_PUBLISHABLE_KEY,
+          supabaseServiceRoleKey: SUPABASE_SERVICE_ROLE_KEY,
+          tableOutcomes: outcomes,
+          hasAdminAccount,
+          connectionErrorMessage: firstConnectionErrMsg,
+        });
+
+        const payload: SystemStatusPayload = {
+          ...evaluation,
+          ...(evaluation.status === 'missing_tables'
+            ? { schemaSql: readSupabaseSchemaSql() }
+            : {}),
+          ...(evaluation.status === 'ready'
+            ? {
+                publicConfig: {
+                  url: SUPABASE_URL,
+                  publishableKey: SUPABASE_PUBLISHABLE_KEY,
+                },
+              }
+            : {}),
+        };
+
+        if (payload.status === 'ready') {
+          cachedReadyStatus = {
+            payload,
+            expiresAt: Date.now() + READY_STATUS_CACHE_TTL_MS,
+          };
+        } else {
+          cachedReadyStatus = null;
+        }
+
+        return payload;
+      } catch {
+        cachedReadyStatus = null;
+        return evaluateSystemSetupState({
+          supabaseUrl: SUPABASE_URL,
+          supabasePublishableKey: SUPABASE_PUBLISHABLE_KEY,
+          supabaseServiceRoleKey: SUPABASE_SERVICE_ROLE_KEY,
+          tableOutcomes: null,
+          hasAdminAccount: false,
+          connectionErrorMessage: 'Unable to reach Supabase right now. Check your URL and keys.',
+        });
+      }
+    };
+
+    const promise = runProbe();
+    inFlightStatusPromise = promise;
+    try {
+      return await promise;
+    } finally {
+      if (inFlightStatusPromise === promise) {
+        inFlightStatusPromise = null;
+      }
+    }
+  }
+
+  app.get('/api/system/status', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const forceFresh = req.query.fresh === '1' || req.query.fresh === 'true';
+    const payload = await computeSystemStatus(forceFresh);
+    res.json(payload);
+  });
+
+  // Synchronous frontend bootstrap script so React knows Supabase readiness on frame 0
+  // without ever showing a "Checking Database Connection" popup on page refresh.
+  app.get('/api/system/bootstrap.js', async (_req, res) => {
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    const payload = await computeSystemStatus(false);
+    const serialized = JSON.stringify(payload)
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+    res.send(`window.__TB_SYSTEM_STATUS__=${serialized};`);
+  });
+
+  function requireSupabaseConfigured(_req: Request, res: Response, next: NextFunction): void {
+    if (!isSupabaseEnvFullyConfigured() || !supabaseAdmin) {
+      res.status(503).json({
+        error: 'Supabase database connection is required before activating this store.',
+        code: 'SUPABASE_NOT_CONFIGURED',
+      });
+      return;
+    }
+    next();
+  }
+
+  app.use(
+    [
+      '/api/site-settings',
+      '/api/payment-gateways',
+      '/api/storefront-overrides',
+      '/api/me',
+      '/api/orders',
+      '/api/reviews',
+      '/api/admin',
+    ],
+    requireSupabaseConfigured
+  );
+
   // ==========================================================================
   // PUBLIC ENDPOINTS
   // ==========================================================================
@@ -880,43 +1081,34 @@ async function startServer() {
     res.status(201).json({ url: saved.url });
   });
 
-  // Helper: verify caller user identity from Supabase Bearer token (or preview header when Supabase Admin is not configured)
+  // Helper: strictly verify caller identity from Supabase Bearer JWT (never trust client spoofing headers)
   async function resolveVerifiedUserFromReq(
     req: Request
   ): Promise<{ id: string; email?: string; fullName?: string; avatarUrl?: string } | null> {
+    if (!supabaseAdmin) return null;
+
     const authHeader = req.headers.authorization || '';
     const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
     const userToken = match ? match[1].trim() : '';
+    if (!userToken) return null;
 
-    if (supabaseAdmin) {
-      if (!userToken) return null;
-      const { data, error } = await supabaseAdmin.auth.getUser(userToken);
-      if (error || !data?.user) return null;
-      const meta = (data.user.user_metadata || {}) as Record<string, unknown>;
-      const fullName =
-        (typeof meta.full_name === 'string' && meta.full_name.trim()) ||
-        (typeof meta.name === 'string' && meta.name.trim()) ||
-        (data.user.email ? data.user.email.split('@')[0] : 'Verified Buyer');
-      const avatarUrl =
-        (typeof meta.avatar_url === 'string' && meta.avatar_url.trim()) ||
-        (typeof meta.picture === 'string' && meta.picture.trim()) ||
-        undefined;
-      return {
-        id: data.user.id,
-        email: data.user.email || undefined,
-        fullName,
-        avatarUrl,
-      };
-    }
+    const { data, error } = await supabaseAdmin.auth.getUser(userToken);
+    if (error || !data?.user) return null;
 
-    const previewUid = cleanText(req.headers['x-preview-user-id'], '', 80);
-    if (!previewUid) return null;
-    const previewEmail = cleanText(req.headers['x-preview-user-email'], '', 120);
-    const previewName = cleanText(req.headers['x-preview-user-name'], '', 80);
+    const meta = (data.user.user_metadata || {}) as Record<string, unknown>;
+    const fullName =
+      (typeof meta.full_name === 'string' && meta.full_name.trim()) ||
+      (typeof meta.name === 'string' && meta.name.trim()) ||
+      (data.user.email ? data.user.email.split('@')[0] : 'Verified Buyer');
+    const avatarUrl =
+      (typeof meta.avatar_url === 'string' && meta.avatar_url.trim()) ||
+      (typeof meta.picture === 'string' && meta.picture.trim()) ||
+      undefined;
     return {
-      id: previewUid,
-      email: previewEmail || undefined,
-      fullName: previewName || 'Verified Buyer',
+      id: data.user.id,
+      email: data.user.email || undefined,
+      fullName,
+      avatarUrl,
     };
   }
 
@@ -1769,39 +1961,69 @@ async function startServer() {
   });
 
   // ==========================================================================
-  // ADMIN AUTHENTICATION ENDPOINTS
+  // ADMIN AUTHENTICATION ENDPOINTS (100% Supabase public.admin_accounts backed)
   // ==========================================================================
 
   app.get('/api/admin/status', async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const envCreds = getEnvAdminCredentials();
-    if (envCreds) {
-      res.json({
-        needsSetup: false,
-        envConfigured: true,
-        supabaseAdminConnected: Boolean(supabaseAdmin),
-      });
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase database connection is required.' });
       return;
     }
-    const stored = await getStoredAdminAccount();
+
+    const { data, error } = await supabaseAdmin
+      .from('admin_accounts')
+      .select('id')
+      .limit(1);
+
+    if (error) {
+      const outcome = classifySupabaseTableProbeError(error);
+      if (outcome === 'missing_table') {
+        res.status(503).json({
+          error: 'Supabase admin_accounts table has not been created yet. Run schema.sql first.',
+          code: 'MISSING_TABLES',
+        });
+        return;
+      }
+      res.status(503).json({ error: 'Unable to check admin account status in Supabase.' });
+      return;
+    }
+
     res.json({
-      needsSetup: !stored,
+      needsSetup: !data || data.length === 0,
       envConfigured: false,
-      supabaseAdminConnected: Boolean(supabaseAdmin),
+      supabaseAdminConnected: true,
     });
   });
 
-  // One-time atomic first-run admin claim (locks itself immediately once claimed or env configured)
+  // One-time atomic first-run admin claim stored securely hashed in Supabase public.admin_accounts
   app.post('/api/admin/setup', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (getEnvAdminCredentials()) {
-      res.status(403).json({ error: 'Admin credentials are already configured.' });
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase database connection is required.' });
       return;
     }
 
-    const existing = await getStoredAdminAccount();
-    if (existing) {
-      res.status(403).json({ error: 'Admin account is already set up. Please sign in.' });
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkLoginRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many requests. Please wait a few minutes.' });
+      return;
+    }
+
+    const { data: existingRows, error: checkErr } = await supabaseAdmin
+      .from('admin_accounts')
+      .select('id')
+      .limit(1);
+
+    if (checkErr) {
+      res.status(503).json({
+        error: 'Supabase tables are not initialized yet. Run schema.sql in Supabase SQL Editor first.',
+      });
+      return;
+    }
+
+    if (existingRows && existingRows.length > 0) {
+      res.status(403).json({ error: 'Admin account is already set up in Supabase. Please sign in.' });
       return;
     }
 
@@ -1812,33 +2034,35 @@ async function startServer() {
     }
 
     const passwordHash = hashPassword(check.password);
+    const { error: insertErr } = await supabaseAdmin.from('admin_accounts').insert({
+      username: check.username,
+      password_hash: passwordHash,
+    });
 
-    if (supabaseAdmin) {
-      const { error } = await supabaseAdmin.from('admin_accounts').insert({
-        username: check.username,
-        password_hash: passwordHash,
-      });
-      if (error && error.code === '23505') {
+    if (insertErr) {
+      if (insertErr.code === '23505') {
         res.status(403).json({ error: 'Admin account already exists. Please sign in.' });
         return;
       }
+      res.status(500).json({ error: 'Could not save admin account to Supabase.' });
+      return;
     }
-
-    memoryStore.adminAccount = {
-      username: check.username,
-      passwordHash,
-    };
 
     const token = createAdminToken(check.username, ADMIN_SESSION_SECRET);
     res.status(201).json({
       token,
       username: check.username,
-      supabaseAdminConnected: Boolean(supabaseAdmin),
+      supabaseAdminConnected: true,
     });
   });
 
   app.post('/api/admin/login', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase database connection is required.' });
+      return;
+    }
+
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkLoginRateLimit(clientIp)) {
       res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes.' });
@@ -1850,23 +2074,6 @@ async function startServer() {
 
     if (!username || !password) {
       res.status(400).json({ error: 'Username and password are required.' });
-      return;
-    }
-
-    const envCreds = getEnvAdminCredentials();
-    if (envCreds) {
-      const userOk = safeEqualStrings(username.toLowerCase(), envCreds.username.toLowerCase());
-      const passOk = safeEqualStrings(password, envCreds.password);
-      if (!userOk || !passOk) {
-        res.status(401).json({ error: 'Invalid username or password.' });
-        return;
-      }
-      const token = createAdminToken(envCreds.username, ADMIN_SESSION_SECRET);
-      res.json({
-        token,
-        username: envCreds.username,
-        supabaseAdminConnected: Boolean(supabaseAdmin),
-      });
       return;
     }
 
@@ -1887,7 +2094,67 @@ async function startServer() {
     res.json({
       token,
       username: stored.username,
-      supabaseAdminConnected: Boolean(supabaseAdmin),
+      supabaseAdminConnected: true,
+    });
+  });
+
+  // Real-time Admin Username / Password update stored hashed in Supabase public.admin_accounts
+  app.put('/api/admin/credentials', requireAdminAuth, async (req: AdminAuthedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Supabase database connection is required.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const newUsername = typeof body.newUsername === 'string' ? body.newUsername.trim() : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+    if (!currentPassword) {
+      res.status(400).json({ error: 'Current password is required to update admin credentials.' });
+      return;
+    }
+
+    const stored = await getStoredAdminAccount();
+    if (!stored) {
+      res.status(404).json({ error: 'Admin account not found in Supabase.' });
+      return;
+    }
+
+    if (!verifyPassword(currentPassword, stored.passwordHash)) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+
+    const targetUsername = newUsername || stored.username;
+    const passwordToValidate = newPassword || currentPassword;
+    const check = validateAdminCredentialsInput(targetUsername, passwordToValidate);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+
+    const nextHash = newPassword ? hashPassword(check.password) : stored.passwordHash;
+    const { error: updateErr } = await supabaseAdmin
+      .from('admin_accounts')
+      .update({
+        username: check.username,
+        password_hash: nextHash,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', stored.id);
+
+    if (updateErr) {
+      res.status(400).json({ error: 'Could not update admin credentials in Supabase.' });
+      return;
+    }
+
+    const freshToken = createAdminToken(check.username, ADMIN_SESSION_SECRET);
+    res.json({
+      token: freshToken,
+      username: check.username,
+      supabaseAdminConnected: true,
     });
   });
 
@@ -3279,6 +3546,8 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`ToolBazaar server running on http://0.0.0.0:${PORT}`);
+    // Pre-warm Supabase status silently in the background so first page load is instant
+    void computeSystemStatus(true).catch(() => {});
   });
 }
 

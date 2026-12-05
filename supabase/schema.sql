@@ -776,25 +776,70 @@ on conflict (id) do update set
   sort_order = excluded.sort_order;
 
 -- ============================================================================
--- SEED DATA: INITIAL NOTIFICATIONS & SAMPLE ORDERS
+-- 7. PRODUCT REVIEWS & VERIFIED BUYER RATINGS TABLE
+-- ============================================================================
+create table if not exists public.product_reviews (
+  id text primary key,
+  tool_id text not null,
+  order_id text,
+  user_id uuid references auth.users(id) on delete set null,
+  author_name text not null,
+  author_email text,
+  rating integer not null check (rating >= 1 and rating <= 5),
+  comment text not null,
+  screenshot_url text,
+  review_date date not null default current_date,
+  status text not null default 'pending' check (status in ('pending', 'approved', 'rejected')),
+  source text not null default 'user' check (source in ('user', 'admin')),
+  verified boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_product_reviews_tool_status
+  on public.product_reviews (tool_id, status, review_date desc);
+
+create index if not exists idx_product_reviews_user_id
+  on public.product_reviews (user_id);
+
+alter table public.product_reviews enable row level security;
+
+drop policy if exists "Read approved or own pending reviews" on public.product_reviews;
+create policy "Read approved or own pending reviews"
+  on public.product_reviews
+  for select
+  using (
+    status = 'approved'
+    or (auth.uid() is not null and user_id = auth.uid() and status = 'pending')
+  );
+
+drop policy if exists "Authenticated users insert own pending review" on public.product_reviews;
+create policy "Authenticated users insert own pending review"
+  on public.product_reviews
+  for insert
+  to authenticated
+  with check (
+    user_id = auth.uid()
+    and status = 'pending'
+    and source = 'user'
+  );
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime'
+      and schemaname = 'public'
+      and tablename = 'product_reviews'
+  ) then
+    alter publication supabase_realtime add table public.product_reviews;
+  end if;
+end $$;
+
+-- ============================================================================
+-- SEED DATA: INITIAL STOREFRONT NOTIFICATIONS
 -- ============================================================================
 insert into public.notifications (id, title, message, time_label, read, accent) values
-  ('notif-1', 'Flash Offer: Extra 20% Off!', 'Apply code BAZAAR20 at checkout for 20% off any AI or Creator tool.', '5m ago', false, 'purple'),
-  ('notif-2', 'Order #ORD-1047 Delivered', 'Your Canva Pro activation link & key are ready inside Orders.', '2h ago', false, 'green'),
-  ('notif-3', 'Adobe CC Restocked', '23 fresh official Creative Cloud All Apps slots are now live at 50% OFF.', '1d ago', true, 'amber')
+  ('notif-1', 'Flash Offer: Extra 20% Off!', 'Apply code BAZAAR20 at checkout for 20% off any AI or Creator tool.', 'Just now', false, 'purple'),
+  ('notif-2', 'Welcome to ToolBazaar', 'Sign in with Google to track your instant orders, credits & verified reviews.', 'Just now', false, 'green')
 on conflict (id) do nothing;
 
-insert into public.orders (
-  order_code, customer_email, items, subtotal, discount, total, promo_code, status, access_key
-) values
-(
-  'ORD-1047', 'arjun.creator@toolbazaar.in',
-  '[{"toolId":"canva-pro","planId":"1m","planLabel":"1 Month","name":"Canva Pro","brand":"canva","unitPrice":1299,"unitOriginalPrice":1999,"quantity":1}]'::jsonb,
-  1299, 0, 1299, null, 'Delivered', 'TB-CNVA-84K2-P9LM'
-),
-(
-  'ORD-1046', 'arjun.creator@toolbazaar.in',
-  '[{"toolId":"capcut-pro","planId":"1m","planLabel":"1 Month","name":"CapCut Pro","brand":"capcut","unitPrice":599,"unitOriginalPrice":999,"quantity":1}]'::jsonb,
-  599, 60, 539, 'SAVE10', 'Active', 'TB-CPCT-39V7-W2QZ'
-)
-on conflict (order_code) do nothing;

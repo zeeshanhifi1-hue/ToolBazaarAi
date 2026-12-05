@@ -36,6 +36,7 @@ import {
   fetchProductAccountsApi,
   fulfillOrderApi,
   updateAdminReviewStatusApi,
+  updateAdminCredentialsApi,
   updateBannerApi,
   updateCategoryApi,
   updateOrderStatusApi,
@@ -452,12 +453,18 @@ export function AdminPanel({
               {activeTab === 'settings' && (
                 <AdminSettingsTab
                   settings={overview.settings}
+                  adminUsername={adminUsername}
                   busy={busy}
                   onSaveSettings={(next) =>
                     runMutation(async () => {
                       await updateSiteSettingsApi(adminToken, next);
                     }, 'Website settings updated live!')
                   }
+                  onUpdateAdminCredentials={async (payload) => {
+                    const updatedAuth = await updateAdminCredentialsApi(adminToken, payload);
+                    onAuthenticated(updatedAuth);
+                    showNotice('Admin login credentials updated in Supabase!');
+                  }}
                 />
               )}
 

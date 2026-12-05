@@ -218,18 +218,33 @@ export function AdminOverviewTab({
 // ============================================================================
 export function AdminSettingsTab({
   settings,
+  adminUsername,
   busy,
   onSaveSettings,
+  onUpdateAdminCredentials,
 }: {
   settings: SiteSettings;
+  adminUsername: string | null;
   busy: boolean;
   onSaveSettings: (next: Partial<SiteSettings>) => Promise<void>;
+  onUpdateAdminCredentials?: (payload: {
+    currentPassword: string;
+    newUsername: string;
+    newPassword?: string;
+  }) => Promise<void>;
 }) {
   const [siteName, setSiteName] = useState(settings.siteName);
   const [siteTagline, setSiteTagline] = useState(settings.siteTagline);
   const [supportEmail, setSupportEmail] = useState(settings.supportEmail);
   const [vipCouponCode, setVipCouponCode] = useState(settings.vipCouponCode);
   const [vipCouponText, setVipCouponText] = useState(settings.vipCouponText);
+
+  const [newAdminUsername, setNewAdminUsername] = useState(adminUsername || '');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [credError, setCredError] = useState<string | null>(null);
+  const [credSaving, setCredSaving] = useState(false);
 
   useEffect(() => {
     setSiteName(settings.siteName);
@@ -238,6 +253,10 @@ export function AdminSettingsTab({
     setVipCouponCode(settings.vipCouponCode);
     setVipCouponText(settings.vipCouponText);
   }, [settings]);
+
+  useEffect(() => {
+    if (adminUsername) setNewAdminUsername(adminUsername);
+  }, [adminUsername]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -250,117 +269,273 @@ export function AdminSettingsTab({
     });
   };
 
+  const handleCredentialsSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onUpdateAdminCredentials) return;
+    setCredError(null);
+
+    const trimmedUser = newAdminUsername.trim();
+    if (trimmedUser.length < 3) {
+      setCredError('Admin username must be at least 3 characters.');
+      return;
+    }
+    if (!currentPassword) {
+      setCredError('Enter your current admin password to confirm this change.');
+      return;
+    }
+    if (newPassword && newPassword.length < 8) {
+      setCredError('New password must be at least 8 characters.');
+      return;
+    }
+    if (newPassword && newPassword !== confirmNewPassword) {
+      setCredError('New password and confirmation do not match.');
+      return;
+    }
+
+    setCredSaving(true);
+    try {
+      await onUpdateAdminCredentials({
+        currentPassword,
+        newUsername: trimmedUser,
+        newPassword: newPassword || undefined,
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+    } catch (err) {
+      setCredError(err instanceof Error ? err.message : 'Failed to update admin credentials.');
+    } finally {
+      setCredSaving(false);
+    }
+  };
+
   return (
-    <form
-      onSubmit={handleSubmit}
-      className="max-w-2xl rounded-2xl bg-[#141126] border border-white/10 p-5 sm:p-6 space-y-4"
-    >
-      <div>
-        <h2 className="font-display font-bold text-base text-white">
-          Website Basic Settings
-        </h2>
-        <p className="text-xs text-[#9E97BE] mt-0.5">
-          Changes update the live storefront header, menu, and promo banner immediately.
-        </p>
-      </div>
+    <div className="space-y-6 max-w-2xl">
+      <form
+        onSubmit={handleSubmit}
+        className="rounded-2xl bg-[#141126] border border-white/10 p-5 sm:p-6 space-y-4"
+      >
+        <div>
+          <h2 className="font-display font-bold text-base text-white">
+            Website Basic Settings
+          </h2>
+          <p className="text-xs text-[#9E97BE] mt-0.5">
+            Changes update the live storefront header, menu, and promo banner immediately.
+          </p>
+        </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label
+              htmlFor="settings-site-name"
+              className="block text-xs font-semibold text-[#CFC9EA] mb-1.5"
+            >
+              Website Name
+            </label>
+            <input
+              id="settings-site-name"
+              type="text"
+              required
+              value={siteName}
+              onChange={(e) => setSiteName(e.target.value)}
+              className="w-full h-11 px-3.5 rounded-xl bg-[#1C1833] border border-white/12 text-sm text-white focus:outline-none focus:border-[#A855F7]"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="settings-support-email"
+              className="block text-xs font-semibold text-[#CFC9EA] mb-1.5"
+            >
+              Support Email
+            </label>
+            <input
+              id="settings-support-email"
+              type="email"
+              required
+              value={supportEmail}
+              onChange={(e) => setSupportEmail(e.target.value)}
+              className="w-full h-11 px-3.5 rounded-xl bg-[#1C1833] border border-white/12 text-sm text-white focus:outline-none focus:border-[#A855F7]"
+            />
+          </div>
+        </div>
+
         <div>
           <label
-            htmlFor="settings-site-name"
+            htmlFor="settings-tagline"
             className="block text-xs font-semibold text-[#CFC9EA] mb-1.5"
           >
-            Website Name
+            Header Subtitle / Tagline
           </label>
           <input
-            id="settings-site-name"
+            id="settings-tagline"
             type="text"
             required
-            value={siteName}
-            onChange={(e) => setSiteName(e.target.value)}
+            value={siteTagline}
+            onChange={(e) => setSiteTagline(e.target.value)}
             className="w-full h-11 px-3.5 rounded-xl bg-[#1C1833] border border-white/12 text-sm text-white focus:outline-none focus:border-[#A855F7]"
           />
         </div>
 
-        <div>
-          <label
-            htmlFor="settings-support-email"
-            className="block text-xs font-semibold text-[#CFC9EA] mb-1.5"
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label
+              htmlFor="settings-coupon-code"
+              className="block text-xs font-semibold text-[#CFC9EA] mb-1.5"
+            >
+              VIP Coupon Code
+            </label>
+            <input
+              id="settings-coupon-code"
+              type="text"
+              value={vipCouponCode}
+              onChange={(e) => setVipCouponCode(e.target.value.toUpperCase())}
+              className="w-full h-11 px-3.5 rounded-xl bg-[#1C1833] border border-white/12 text-sm font-bold text-white uppercase focus:outline-none focus:border-[#A855F7]"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <label
+              htmlFor="settings-coupon-text"
+              className="block text-xs font-semibold text-[#CFC9EA] mb-1.5"
+            >
+              Side Menu Coupon Message
+            </label>
+            <input
+              id="settings-coupon-text"
+              type="text"
+              value={vipCouponText}
+              onChange={(e) => setVipCouponText(e.target.value)}
+              className="w-full h-11 px-3.5 rounded-xl bg-[#1C1833] border border-white/12 text-sm text-white focus:outline-none focus:border-[#A855F7]"
+            />
+          </div>
+        </div>
+
+        <div className="pt-2">
+          <button
+            type="submit"
+            disabled={busy}
+            className="inline-flex items-center gap-2 h-11 px-5 rounded-xl bg-[#7C3AED] hover:bg-[#8B5CF6] disabled:opacity-60 text-sm font-bold text-white shadow-[0_6px_20px_rgba(124,58,237,0.4)]"
           >
-            Support Email
-          </label>
-          <input
-            id="settings-support-email"
-            type="email"
-            required
-            value={supportEmail}
-            onChange={(e) => setSupportEmail(e.target.value)}
-            className="w-full h-11 px-3.5 rounded-xl bg-[#1C1833] border border-white/12 text-sm text-white focus:outline-none focus:border-[#A855F7]"
-          />
+            <Save className="w-4 h-4" />
+            {busy ? 'Saving Settings...' : 'Save Website Settings'}
+          </button>
         </div>
-      </div>
+      </form>
 
-      <div>
-        <label
-          htmlFor="settings-tagline"
-          className="block text-xs font-semibold text-[#CFC9EA] mb-1.5"
+      {onUpdateAdminCredentials && (
+        <form
+          onSubmit={handleCredentialsSubmit}
+          className="rounded-2xl bg-[#141126] border border-white/10 p-5 sm:p-6 space-y-4"
         >
-          Header Subtitle / Tagline
-        </label>
-        <input
-          id="settings-tagline"
-          type="text"
-          required
-          value={siteTagline}
-          onChange={(e) => setSiteTagline(e.target.value)}
-          className="w-full h-11 px-3.5 rounded-xl bg-[#1C1833] border border-white/12 text-sm text-white focus:outline-none focus:border-[#A855F7]"
-        />
-      </div>
+          <div>
+            <h2 className="font-display font-bold text-base text-white">
+              Admin Login Security (Supabase)
+            </h2>
+            <p className="text-xs text-[#9E97BE] mt-0.5">
+              Admin username and encrypted password are stored directly in your Supabase{' '}
+              <code className="text-[#C4B5FD]">public.admin_accounts</code> table — never in{' '}
+              <code className="text-[#C4B5FD]">.env</code>.
+            </p>
+          </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div>
-          <label
-            htmlFor="settings-coupon-code"
-            className="block text-xs font-semibold text-[#CFC9EA] mb-1.5"
-          >
-            VIP Coupon Code
-          </label>
-          <input
-            id="settings-coupon-code"
-            type="text"
-            value={vipCouponCode}
-            onChange={(e) => setVipCouponCode(e.target.value.toUpperCase())}
-            className="w-full h-11 px-3.5 rounded-xl bg-[#1C1833] border border-white/12 text-sm font-bold text-white uppercase focus:outline-none focus:border-[#A855F7]"
-          />
-        </div>
-        <div className="sm:col-span-2">
-          <label
-            htmlFor="settings-coupon-text"
-            className="block text-xs font-semibold text-[#CFC9EA] mb-1.5"
-          >
-            Side Menu Coupon Message
-          </label>
-          <input
-            id="settings-coupon-text"
-            type="text"
-            value={vipCouponText}
-            onChange={(e) => setVipCouponText(e.target.value)}
-            className="w-full h-11 px-3.5 rounded-xl bg-[#1C1833] border border-white/12 text-sm text-white focus:outline-none focus:border-[#A855F7]"
-          />
-        </div>
-      </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label
+                htmlFor="admin-sec-username"
+                className="block text-xs font-semibold text-[#CFC9EA] mb-1.5"
+              >
+                Admin Username
+              </label>
+              <input
+                id="admin-sec-username"
+                type="text"
+                required
+                value={newAdminUsername}
+                onChange={(e) => setNewAdminUsername(e.target.value)}
+                className="w-full h-11 px-3.5 rounded-xl bg-[#1C1833] border border-white/12 text-sm text-white focus:outline-none focus:border-[#A855F7]"
+              />
+            </div>
 
-      <div className="pt-2">
-        <button
-          type="submit"
-          disabled={busy}
-          className="inline-flex items-center gap-2 h-11 px-5 rounded-xl bg-[#7C3AED] hover:bg-[#8B5CF6] disabled:opacity-60 text-sm font-bold text-white shadow-[0_6px_20px_rgba(124,58,237,0.4)]"
-        >
-          <Save className="w-4 h-4" />
-          {busy ? 'Saving Settings...' : 'Save Website Settings'}
-        </button>
-      </div>
-    </form>
+            <div>
+              <label
+                htmlFor="admin-sec-current-pass"
+                className="block text-xs font-semibold text-[#CFC9EA] mb-1.5"
+              >
+                Current Password (Required)
+              </label>
+              <input
+                id="admin-sec-current-pass"
+                type="password"
+                autoComplete="current-password"
+                required
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Enter current password"
+                className="w-full h-11 px-3.5 rounded-xl bg-[#1C1833] border border-white/12 text-sm text-white placeholder:text-[#7D769D] focus:outline-none focus:border-[#A855F7]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label
+                htmlFor="admin-sec-new-pass"
+                className="block text-xs font-semibold text-[#CFC9EA] mb-1.5"
+              >
+                New Password (Optional)
+              </label>
+              <input
+                id="admin-sec-new-pass"
+                type="password"
+                autoComplete="new-password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="Min 8 chars to change"
+                className="w-full h-11 px-3.5 rounded-xl bg-[#1C1833] border border-white/12 text-sm text-white placeholder:text-[#7D769D] focus:outline-none focus:border-[#A855F7]"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="admin-sec-confirm-pass"
+                className="block text-xs font-semibold text-[#CFC9EA] mb-1.5"
+              >
+                Confirm New Password
+              </label>
+              <input
+                id="admin-sec-confirm-pass"
+                type="password"
+                autoComplete="new-password"
+                value={confirmNewPassword}
+                onChange={(e) => setConfirmNewPassword(e.target.value)}
+                placeholder="Re-enter new password"
+                className="w-full h-11 px-3.5 rounded-xl bg-[#1C1833] border border-white/12 text-sm text-white placeholder:text-[#7D769D] focus:outline-none focus:border-[#A855F7]"
+              />
+            </div>
+          </div>
+
+          {credError && (
+            <div
+              role="alert"
+              className="rounded-xl bg-rose-500/15 border border-rose-400/35 px-3.5 py-2.5 text-xs font-medium text-rose-200"
+            >
+              {credError}
+            </div>
+          )}
+
+          <div className="pt-1">
+            <button
+              type="submit"
+              disabled={credSaving || busy}
+              className="inline-flex items-center gap-2 h-11 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-sm font-bold text-white shadow-[0_6px_20px_rgba(16,185,129,0.35)]"
+            >
+              <Save className="w-4 h-4" />
+              {credSaving ? 'Updating in Supabase...' : 'Update Admin Credentials'}
+            </button>
+          </div>
+        </form>
+      )}
+    </div>
   );
 }
 

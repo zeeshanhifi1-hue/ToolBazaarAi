@@ -95,26 +95,26 @@ cd ToolBazaarAi
 npm install
 ```
 
-### 2. Configure Environment Variables
+### 2. Configure Your Own Supabase Environment Variables
 
-Copy `.env.example` to `.env` and fill in your credentials:
+Copy `.env.example` to `.env` (or configure Secrets in your deployment platform). **No secrets or admin passwords are stored in the repository or `.env`** — every deployment must connect its own Supabase project before going live:
 
 ```env
-# Supabase Public Configuration (Storefront + Google OAuth)
+# Public Supabase Configuration (Storefront + Google OAuth)
 NEXT_PUBLIC_SUPABASE_URL="https://your-project.supabase.co"
-NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY="your-supabase-anon-or-publishable-key"
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY="your-supabase-publishable-or-anon-key"
 
-# Server-Only Secrets (NEVER expose to browser)
+# Server-Only Secret (NEVER expose to browser)
 SUPABASE_SERVICE_ROLE_KEY="your-supabase-service-role-key"
-ADMIN_USERNAME="your-admin-username"
-ADMIN_PASSWORD="your-strong-admin-password"
 ```
 
-### 3. Initialize Supabase Database
+### 3. Automatic Database Schema & Admin Setup
 
-1. Open your **Supabase Dashboard → SQL Editor → New Query**.
-2. Paste and run the full SQL script from [`supabase/schema.sql`](supabase/schema.sql).
-3. Enable **Google** under **Authentication → Providers** and add your app URL to **Redirect URLs**.
+1. Start/deploy the app with your Supabase environment variables configured.
+2. If your Supabase tables have not been created yet, the website automatically displays the **Supabase Database Setup** screen with the complete one-click copyable SQL code ([`supabase/schema.sql`](supabase/schema.sql)).
+3. Paste and run the SQL in **Supabase Dashboard → SQL Editor → New Query** — the app detects the new tables automatically and goes live!
+4. Create your **Admin Username & Password** directly from the setup screen (or `/admin`) — credentials are securely hashed (`scrypt`) and stored in real time inside your Supabase `public.admin_accounts` table.
+5. Enable **Google** under **Supabase → Authentication → Providers** and add your deployed URL to **Redirect URLs**.
 
 ### 4. Run Locally or Deploy to Production
 

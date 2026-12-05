@@ -160,7 +160,7 @@ export async function getInitialAuthSession(): Promise<Session | null> {
 }
 
 export async function fetchLiveUserProfile(
-  previewUser?: Pick<UserProfile, 'id' | 'email' | 'fullName'> | null
+  _previewUser?: Pick<UserProfile, 'id' | 'email' | 'fullName'> | null
 ): Promise<UserProfile | null> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (supabase) {
@@ -170,13 +170,8 @@ export async function fetchLiveUserProfile(
       headers.Authorization = `Bearer ${token}`;
     }
   }
-  if (previewUser?.id) {
-    headers['x-preview-user-id'] = previewUser.id;
-    if (previewUser.email) headers['x-preview-user-email'] = previewUser.email;
-    if (previewUser.fullName) headers['x-preview-user-name'] = previewUser.fullName;
-  }
 
-  if (!headers.Authorization && !headers['x-preview-user-id']) {
+  if (!headers.Authorization) {
     return null;
   }
 

@@ -32,7 +32,8 @@ import {
   updateCartItemQuantity,
 } from './utils/storeLogic';
 import { mapAuthUserToProfile } from './utils/authHelpers';
-import { isSupabaseConfigured } from './lib/supabase';
+import { initSupabaseRuntimeConfig, isSupabaseConfigured } from './lib/supabase';
+import type { SystemStatusPayload } from './utils/supabaseSetupLogic';
 import {
   completeOAuthFromMessage,
   fetchLiveUserProfile,
@@ -74,6 +75,7 @@ import { OrdersView } from './components/OrdersView';
 import { CategoriesView } from './components/CategoriesView';
 import { ProfileView } from './components/ProfileView';
 import { AdminPanel } from './components/AdminPanel';
+import { DatabaseSetupGate } from './components/DatabaseSetupGate';
 import {
   NotificationsModal,
   SearchBarOverlay,
@@ -96,12 +98,38 @@ function readStorage<T>(key: string, fallback: T): T {
   }
 }
 
+function readBootstrappedSystemStatus(): SystemStatusPayload | null {
+  if (typeof window === 'undefined') return null;
+  const payload = (window as Window & { __TB_SYSTEM_STATUS__?: SystemStatusPayload })
+    .__TB_SYSTEM_STATUS__;
+  if (!payload || typeof payload !== 'object' || typeof payload.status !== 'string') {
+    return null;
+  }
+  if (
+    payload.status === 'ready' &&
+    payload.publicConfig?.url &&
+    payload.publicConfig?.publishableKey
+  ) {
+    initSupabaseRuntimeConfig(payload.publicConfig.url, payload.publicConfig.publishableKey);
+  }
+  return payload;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [activeCategory, setActiveCategory] = useState<CategoryId>('all');
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [showAllTools, setShowAllTools] = useState(true);
+
+  const [systemStatus, setSystemStatus] = useState<SystemStatusPayload | null>(
+    readBootstrappedSystemStatus
+  );
+  const [systemLoading, setSystemLoading] = useState<boolean>(() => systemStatus === null);
+  const [systemChecking, setSystemChecking] = useState(false);
+  const [showAdminClaimAfterSql, setShowAdminClaimAfterSql] = useState(false);
+  const sawMissingTablesRef = useRef(systemStatus?.status === 'missing_tables');
+  const isDatabaseReady = systemStatus?.status === 'ready';
 
   const [isAdminRoute, setIsAdminRoute] = useState<boolean>(
     () => window.location.pathname === '/admin'
@@ -173,6 +201,59 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  const checkSystemStatus = useCallback(async (isManual = false) => {
+    if (isManual) setSystemChecking(true);
+    try {
+      const endpoint = isManual ? '/api/system/status?fresh=1' : '/api/system/status';
+      const res = await fetch(endpoint, { cache: 'no-store' });
+      if (!res.ok) {
+        throw new Error(`Status check failed (${res.status})`);
+      }
+      const data = (await res.json()) as SystemStatusPayload;
+      if (data.status === 'missing_tables') {
+        sawMissingTablesRef.current = true;
+      }
+      if (data.status === 'ready') {
+        if (data.publicConfig?.url && data.publicConfig?.publishableKey) {
+          initSupabaseRuntimeConfig(data.publicConfig.url, data.publicConfig.publishableKey);
+        }
+        if (sawMissingTablesRef.current && !data.hasAdminAccount) {
+          setShowAdminClaimAfterSql(true);
+        }
+      }
+      setSystemStatus(data);
+    } catch {
+      setSystemStatus((prev) =>
+        prev ?? {
+          status: 'connection_error',
+          env: {
+            supabaseUrl: false,
+            supabasePublishableKey: false,
+            supabaseServiceRoleKey: false,
+            publishableKeyLeaksSecret: false,
+          },
+          tables: [],
+          missingTables: [],
+          createdTableCount: 0,
+          totalTableCount: 11,
+          hasAdminAccount: false,
+          errorMessage: 'Unable to reach the backend status endpoint. Please retry.',
+        }
+      );
+    } finally {
+      setSystemLoading(false);
+      if (isManual) setSystemChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!systemStatus) {
+      void checkSystemStatus(false);
+    }
+    // Only fall back to a client fetch if the backend bootstrap script was unavailable
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     if (siteSettings.siteName) {
       document.title = `${siteSettings.siteName} — ${siteSettings.siteTagline}`;
@@ -238,7 +319,7 @@ export default function App() {
 
   // Listen for Supabase Google OAuth sessions in real time + popup postMessage bridge
   useEffect(() => {
-    if (!isSupabaseConfigured) return;
+    if (!isDatabaseReady || !isSupabaseConfigured) return;
 
     let cancelled = false;
     let unsubProfile: (() => void) | null = null;
@@ -318,10 +399,12 @@ export default function App() {
       if (unsubProfile) unsubProfile();
       window.removeEventListener('message', handleOAuthPopupMessage);
     };
-  }, []);
+  }, [isDatabaseReady]);
 
   // Sync live storefront data from Supabase and subscribe to Realtime Postgres changes
   useEffect(() => {
+    if (!isDatabaseReady) return;
+
     let cancelled = false;
 
     const loadInitial = async () => {
@@ -441,7 +524,7 @@ export default function App() {
       cancelled = true;
       unsubscribe();
     };
-  }, []);
+  }, [isDatabaseReady]);
 
   // Authoritative real-time refresh for signed-in user's wallet balance, orders & reviews
   const refreshAuthenticatedUserData = useCallback(async () => {
@@ -478,6 +561,7 @@ export default function App() {
 
   // Re-fetch user-scoped reviews, orders & wallet balance whenever user changes, opens Orders/Profile/Cart, or returns from Admin
   useEffect(() => {
+    if (!isDatabaseReady) return;
     let cancelled = false;
     void fetchReviewsFromDb(user).then((rows) => {
       if (!cancelled && rows) setReviews(rows);
@@ -488,7 +572,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [user?.id, refreshAuthenticatedUserData]);
+  }, [isDatabaseReady, user?.id, refreshAuthenticatedUserData]);
 
   useEffect(() => {
     if (!user?.id || isAdminRoute) return;
@@ -863,6 +947,35 @@ export default function App() {
     const match = categories.find((c) => c.id === activeCategory);
     return match ? `${match.label} — Premium` : 'Trending Premium Tools';
   }, [activeCategory, categories]);
+
+  if (systemLoading && !systemStatus) {
+    return <div className="min-h-screen bg-[#090713]" />;
+  }
+
+  if (
+    !isDatabaseReady ||
+    (showAdminClaimAfterSql && !systemStatus?.hasAdminAccount && !adminToken)
+  ) {
+    return (
+      <DatabaseSetupGate
+        systemStatus={systemStatus}
+        checking={systemChecking}
+        showAdminClaimAfterSql={showAdminClaimAfterSql}
+        onRecheck={() => checkSystemStatus(true)}
+        onAdminCreatedAndEnter={(auth) => {
+          handleAdminAuthenticated(auth);
+          setShowAdminClaimAfterSql(false);
+          setSystemStatus((prev) =>
+            prev ? { ...prev, hasAdminAccount: true } : prev
+          );
+          navigateToAdmin();
+        }}
+        onContinueToLiveStore={() => {
+          setShowAdminClaimAfterSql(false);
+        }}
+      />
+    );
+  }
 
   if (isAdminRoute) {
     return (

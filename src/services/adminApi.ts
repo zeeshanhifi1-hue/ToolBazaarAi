@@ -125,6 +125,21 @@ export function updateSiteSettingsApi(
   });
 }
 
+export function updateAdminCredentialsApi(
+  token: string,
+  payload: {
+    currentPassword: string;
+    newUsername: string;
+    newPassword?: string;
+  }
+): Promise<AdminAuthResponse> {
+  return apiRequest<AdminAuthResponse>('/api/admin/credentials', {
+    method: 'PUT',
+    token,
+    body: payload,
+  });
+}
+
 export function createToolApi(
   token: string,
   tool: Partial<ToolProduct>

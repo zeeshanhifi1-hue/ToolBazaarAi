@@ -136,10 +136,8 @@ export async function fetchOrdersFromDb(
 
   // Prefer server-authoritative /api/me/orders so RLS or unmigrated columns never hide orders
   try {
-    const headers = await buildUserAuthHeaders(
-      previewUser || (userId ? { id: userId, email: '', fullName: '' } : null)
-    );
-    if (headers.Authorization || headers['x-preview-user-id']) {
+    const headers = await buildUserAuthHeaders();
+    if (headers.Authorization) {
       const res = await fetch('/api/me/orders', {
         method: 'GET',
         headers,
@@ -264,7 +262,7 @@ export async function uploadPaymentProofApi(
 }
 
 async function buildUserAuthHeaders(
-  previewUser?: Pick<UserProfile, 'id' | 'email' | 'fullName'> | null
+  _previewUser?: Pick<UserProfile, 'id' | 'email' | 'fullName'> | null
 ): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -275,11 +273,6 @@ async function buildUserAuthHeaders(
     if (token) {
       headers.Authorization = `Bearer ${token}`;
     }
-  }
-  if (previewUser?.id) {
-    headers['x-preview-user-id'] = previewUser.id;
-    if (previewUser.email) headers['x-preview-user-email'] = previewUser.email;
-    if (previewUser.fullName) headers['x-preview-user-name'] = previewUser.fullName;
   }
   return headers;
 }
